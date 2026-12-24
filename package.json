@@ -1,0 +1,185 @@
+{
+  "name": "stepcast",
+  "displayName": "StepCast",
+  "description": "Forward-recording tutorial extension for VS Code — capture clean multi-file checkpoints and replay net diffs with smooth simulated typing.",
+  "version": "0.1.0",
+  "publisher": "stepcast",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Education",
+    "Other"
+  ],
+  "keywords": [
+    "tutorial",
+    "recording",
+    "youtube",
+    "screencast",
+    "live coding",
+    "presentation",
+    "typing"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "stepcast.selectSession",
+        "title": "StepCast: Select / Create Session"
+      },
+      {
+        "command": "stepcast.toggleRecord",
+        "title": "StepCast: Start / Stop Recording"
+      },
+      {
+        "command": "stepcast.saveStep",
+        "title": "StepCast: Save Step"
+      },
+      {
+        "command": "stepcast.updateStep",
+        "title": "StepCast: Update Current Step"
+      },
+      {
+        "command": "stepcast.nextStep",
+        "title": "StepCast: Next Step"
+      },
+      {
+        "command": "stepcast.prevStep",
+        "title": "StepCast: Previous Step"
+      },
+      {
+        "command": "stepcast.toggleAutoPlay",
+        "title": "StepCast: Toggle Auto-Play"
+      },
+      {
+        "command": "stepcast.resetToStart",
+        "title": "StepCast: Reset to Start (New Take)"
+      },
+      {
+        "command": "stepcast.clearFocus",
+        "title": "StepCast: Clear Focus Dimming"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "stepcast.selectSession",
+        "key": "ctrl+alt+o",
+        "mac": "cmd+alt+o"
+      },
+      {
+        "command": "stepcast.toggleRecord",
+        "key": "ctrl+alt+r",
+        "mac": "cmd+alt+r"
+      },
+      {
+        "command": "stepcast.saveStep",
+        "key": "ctrl+alt+c",
+        "mac": "cmd+alt+c"
+      },
+      {
+        "command": "stepcast.nextStep",
+        "key": "ctrl+alt+right",
+        "mac": "cmd+alt+right"
+      },
+      {
+        "command": "stepcast.prevStep",
+        "key": "ctrl+alt+left",
+        "mac": "cmd+alt+left"
+      },
+      {
+        "command": "stepcast.toggleAutoPlay",
+        "key": "ctrl+alt+p",
+        "mac": "cmd+alt+p"
+      },
+      {
+        "command": "stepcast.resetToStart",
+        "key": "ctrl+alt+0",
+        "mac": "cmd+alt+0"
+      },
+      {
+        "command": "stepcast.clearFocus",
+        "key": "ctrl+alt+escape",
+        "mac": "cmd+alt+escape"
+      }
+    ],
+    "configuration": {
+      "title": "StepCast",
+      "properties": {
+        "stepcast.playbackMode": {
+          "type": "string",
+          "enum": [
+            "typing",
+            "instant"
+          ],
+          "default": "typing",
+          "description": "Replay diffs with simulated typing animation or apply them instantly."
+        },
+        "stepcast.typingSpeedMs": {
+          "type": "number",
+          "default": 12,
+          "minimum": 1,
+          "description": "Delay in milliseconds between typed characters/bursts during simulated typing playback."
+        },
+        "stepcast.autoPlayDelayMs": {
+          "type": "number",
+          "default": 1000,
+          "minimum": 0,
+          "description": "Pause in milliseconds between steps when Auto-Play is active."
+        },
+        "stepcast.autoRecordFileCreation": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically record a createFile step when a new file is created in the workspace during recording."
+        },
+        "stepcast.showFileCreationToast": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a brief auto-dismissing notification when StepCast creates a new file during playback."
+        },
+        "stepcast.fileHighlightDurationMs": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 0,
+          "description": "How long (in milliseconds) to highlight newly created files in the Explorer sidebar."
+        },
+        "stepcast.focusHighlight": {
+          "type": "boolean",
+          "default": true,
+          "description": "Dim unchanged lines during edit playback so the viewer's eye snaps to new code."
+        },
+        "stepcast.focusDimOpacity": {
+          "type": "string",
+          "default": "0.35",
+          "description": "CSS opacity applied to unchanged lines when focus highlighting is enabled."
+        },
+        "stepcast.silentPlayback": {
+          "type": "boolean",
+          "default": true,
+          "description": "Suppress VS Code information popups during playback and reset so screen recordings stay clean."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "npm run check-types && node esbuild.js",
+    "check-types": "tsc --noEmit",
+    "watch": "node esbuild.js --watch",
+    "package": "npm run check-types && node esbuild.js --production",
+    "vscode:prepublish": "npm run package",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "diff": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/diff": "^7.0.0",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0"
+  }
+}
