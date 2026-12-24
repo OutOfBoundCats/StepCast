@@ -4,6 +4,7 @@
   "description": "Forward-recording tutorial extension for VS Code — capture clean multi-file checkpoints and replay net diffs with smooth simulated typing.",
   "version": "0.1.0",
   "publisher": "stepcast",
+  "icon": "images/icon.png",
   "license": "MIT",
   "engines": {
     "vscode": "^1.93.0"

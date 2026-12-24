@@ -1,4 +1,8 @@
-# StepCast
+<p align="center">
+  <img src="images/icon.png" alt="StepCast Logo" width="128" height="128" />
+</p>
+
+<h1 align="center">StepCast</h1>
 
 **StepCast** is a forward-recording tutorial extension for VS Code. Write code naturally forward, capture clean checkpoints (and newly created files) across multiple files, reset the project cleanly before hitting record, and replay only the net diffs with smooth simulated typing, automatic tab switching, Explorer highlighting, and unchanged-line focus dimming.
 
