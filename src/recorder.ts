@@ -1,6 +1,8 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { SessionStorage } from './storage';
+import { STEPCAST_TERMINAL_NAME } from './terminalPlayer';
+import { formatCommandLabel } from './terminalUtils';
 import { getStepCastConfig, StepAction, StepCastSession, StepCastStep } from './types';
 
 const decoder = new TextDecoder('utf-8');
@@ -18,7 +20,8 @@ export type UpdateStepResult =
   | { status: 'no-active-step' }
   | { status: 'no-editor' }
   | { status: 'ignored-file' }
-  | { status: 'file-mismatch'; expected: string; actual: string };
+  | { status: 'file-mismatch'; expected: string; actual: string }
+  | { status: 'command-step'; step: StepCastStep };
 
 export class Recorder implements vscode.Disposable {
   private session: StepCastSession | undefined;
@@ -27,8 +30,10 @@ export class Recorder implements vscode.Disposable {
   private readonly preEditSnapshots = new Map<string, string>();
   private readonly disposables: vscode.Disposable[] = [];
   private readonly _onDidChangeState = new vscode.EventEmitter<void>();
+  private readonly _onDidCaptureStep = new vscode.EventEmitter<StepCastStep>();
 
   readonly onDidChangeState = this._onDidChangeState.event;
+  readonly onDidCaptureStep = this._onDidCaptureStep.event;
 
   constructor(private readonly storage: SessionStorage) {
     this.disposables.push(
@@ -39,6 +44,14 @@ export class Recorder implements vscode.Disposable {
         this.snapshotDocumentIfNeeded(doc);
       })
     );
+
+    if (typeof vscode.window.onDidEndTerminalShellExecution === 'function') {
+      this.disposables.push(
+        vscode.window.onDidEndTerminalShellExecution((event) => {
+          void this.handleTerminalExecutionEnd(event);
+        })
+      );
+    }
   }
 
   getActiveSession(): StepCastSession | undefined {
@@ -175,6 +188,65 @@ export class Recorder implements vscode.Disposable {
     }
   }
 
+  private async handleTerminalExecutionEnd(
+    event: vscode.TerminalShellExecutionEndEvent
+  ): Promise<void> {
+    if (!this.recording || this.suppressDepth > 0 || !this.session) {
+      return;
+    }
+
+    const config = getStepCastConfig();
+    if (!config.autoRecordTerminalCommands) {
+      return;
+    }
+
+    if (event.terminal.name === STEPCAST_TERMINAL_NAME) {
+      return;
+    }
+
+    const command = event.execution.commandLine.value.trim();
+    if (!command) {
+      return;
+    }
+
+    const cwd = event.execution.cwd
+      ? this.storage.toSessionDirectoryPath(event.execution.cwd)
+      : undefined;
+
+    await this.appendCommandStep(command, cwd);
+  }
+
+  async recordTerminalCommand(command: string, cwd?: string): Promise<StepCastStep | undefined> {
+    if (!this.session) {
+      return undefined;
+    }
+    const trimmed = command.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    return this.appendCommandStep(trimmed, cwd);
+  }
+
+  private async appendCommandStep(command: string, cwd?: string): Promise<StepCastStep> {
+    const step: StepCastStep = {
+      id: this.nextStepId(this.session!),
+      action: 'runCommand',
+      label: formatCommandLabel(command),
+      filePath: '',
+      content: '',
+      cursor: { line: 0, character: 0 },
+      scrollLine: 0,
+      command,
+      ...(cwd ? { cwd } : {}),
+    };
+
+    this.session!.steps.push(step);
+    await this.runWithoutTracking(() => this.storage.saveSession(this.session!));
+    this._onDidChangeState.fire();
+    this._onDidCaptureStep.fire(step);
+    return step;
+  }
+
   async saveStep(): Promise<SaveStepResult> {
     if (!this.session) {
       return { status: 'no-session' };
@@ -243,6 +315,11 @@ export class Recorder implements vscode.Disposable {
       return { status: 'no-active-step' };
     }
 
+    const targetStep = this.session.steps[stepIndex];
+    if (targetStep.action === 'runCommand') {
+      return { status: 'command-step', step: targetStep };
+    }
+
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
       return { status: 'no-editor' };
@@ -253,7 +330,6 @@ export class Recorder implements vscode.Disposable {
       return { status: 'ignored-file' };
     }
 
-    const targetStep = this.session.steps[stepIndex];
     if (targetStep.filePath !== filePath) {
       return {
         status: 'file-mismatch',
@@ -273,6 +349,25 @@ export class Recorder implements vscode.Disposable {
     this._onDidChangeState.fire();
 
     return { status: 'updated', step: targetStep };
+  }
+
+  async updateCommandStep(stepIndex: number, command: string): Promise<StepCastStep | undefined> {
+    if (!this.session || stepIndex < 0 || stepIndex >= this.session.steps.length) {
+      return undefined;
+    }
+    const targetStep = this.session.steps[stepIndex];
+    if (targetStep.action !== 'runCommand') {
+      return undefined;
+    }
+    const trimmed = command.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    targetStep.command = trimmed;
+    targetStep.label = formatCommandLabel(trimmed);
+    await this.runWithoutTracking(() => this.storage.saveSession(this.session!));
+    this._onDidChangeState.fire();
+    return targetStep;
   }
 
   private async resolveInitialContent(
@@ -324,6 +419,7 @@ export class Recorder implements vscode.Disposable {
 
   dispose(): void {
     this._onDidChangeState.dispose();
+    this._onDidCaptureStep.dispose();
     for (const d of this.disposables) {
       d.dispose();
     }

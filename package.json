@@ -6,7 +6,7 @@
   "publisher": "stepcast",
   "license": "MIT",
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.93.0"
   },
   "categories": [
     "Education",
@@ -38,6 +38,10 @@
       {
         "command": "stepcast.saveStep",
         "title": "StepCast: Save Step"
+      },
+      {
+        "command": "stepcast.recordTerminalCommand",
+        "title": "StepCast: Record Terminal Command"
       },
       {
         "command": "stepcast.updateStep",
@@ -82,13 +86,13 @@
       },
       {
         "command": "stepcast.nextStep",
-        "key": "ctrl+alt+right",
-        "mac": "cmd+alt+right"
+        "key": "ctrl+shift+numpad6",
+        "mac": "cmd+shift+numpad6"
       },
       {
         "command": "stepcast.prevStep",
-        "key": "ctrl+alt+left",
-        "mac": "cmd+alt+left"
+        "key": "ctrl+shift+numpad4",
+        "mac": "cmd+shift+numpad4"
       },
       {
         "command": "stepcast.toggleAutoPlay",
@@ -135,6 +139,22 @@
           "default": true,
           "description": "Automatically record a createFile step when a new file is created in the workspace during recording."
         },
+        "stepcast.autoRecordTerminalCommands": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically record terminal commands executed in VS Code's integrated terminal during recording (requires VS Code Shell Integration)."
+        },
+        "stepcast.highlightTerminalCommand": {
+          "type": "boolean",
+          "default": true,
+          "description": "Highlight the typed command in the StepCast terminal right before executing it during playback."
+        },
+        "stepcast.commandHighlightPauseMs": {
+          "type": "number",
+          "default": 450,
+          "minimum": 0,
+          "description": "Pause in milliseconds after highlighting a typed terminal command before executing it."
+        },
         "stepcast.showFileCreationToast": {
           "type": "boolean",
           "default": true,
@@ -155,6 +175,12 @@
           "type": "string",
           "default": "0.35",
           "description": "CSS opacity applied to unchanged lines when focus highlighting is enabled."
+        },
+        "stepcast.focusHighlightDurationMs": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 0,
+          "description": "How long (in milliseconds) to keep unchanged lines dimmed after a step finishes before revealing the full file. Set to 0 to keep dimmed until cleared manually or the next step."
         },
         "stepcast.silentPlayback": {
           "type": "boolean",

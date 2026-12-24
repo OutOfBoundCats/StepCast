@@ -9,6 +9,7 @@ export class FocusDecorator implements vscode.Disposable {
   private decorationType: vscode.TextEditorDecorationType | undefined;
   private currentOpacity: string | undefined;
   private dimmedEditors = new Set<vscode.TextEditor>();
+  private autoClearTimers = new Map<vscode.TextEditor, ReturnType<typeof setTimeout>>();
   private suppressAutoClear = false;
   private readonly disposables: vscode.Disposable[] = [];
 
@@ -53,8 +54,14 @@ export class FocusDecorator implements vscode.Disposable {
 
   /**
    * Dims every line in `editor` that is NOT in `changedLines` (0-based line indices).
+   * Pass `{ autoClear: false }` during active typing so the spotlight stays on the
+   * current line until typing completes.
    */
-  applyFocus(editor: vscode.TextEditor, changedLines: ReadonlySet<number>): void {
+  applyFocus(
+    editor: vscode.TextEditor,
+    changedLines: ReadonlySet<number>,
+    options?: { autoClear?: boolean }
+  ): void {
     const config = getStepCastConfig();
     if (!config.focusHighlight) {
       this.clearEditor(editor);
@@ -99,9 +106,28 @@ export class FocusDecorator implements vscode.Disposable {
     const decoration = this.ensureDecorationType(config.focusDimOpacity);
     editor.setDecorations(decoration, ranges);
     this.dimmedEditors.add(editor);
+
+    this.cancelTimer(editor);
+    const shouldAutoClear = options?.autoClear !== false;
+    if (shouldAutoClear && config.focusHighlightDurationMs > 0) {
+      const timer = setTimeout(() => {
+        this.autoClearTimers.delete(editor);
+        this.clearEditor(editor);
+      }, config.focusHighlightDurationMs);
+      this.autoClearTimers.set(editor, timer);
+    }
+  }
+
+  private cancelTimer(editor: vscode.TextEditor): void {
+    const existing = this.autoClearTimers.get(editor);
+    if (existing) {
+      clearTimeout(existing);
+      this.autoClearTimers.delete(editor);
+    }
   }
 
   clearEditor(editor: vscode.TextEditor): void {
+    this.cancelTimer(editor);
     if (this.decorationType) {
       editor.setDecorations(this.decorationType, []);
     }
@@ -109,6 +135,10 @@ export class FocusDecorator implements vscode.Disposable {
   }
 
   clearAll(): void {
+    for (const timer of this.autoClearTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.autoClearTimers.clear();
     if (this.decorationType) {
       for (const editor of vscode.window.visibleTextEditors) {
         editor.setDecorations(this.decorationType, []);

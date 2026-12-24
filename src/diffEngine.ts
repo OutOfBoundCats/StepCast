@@ -223,3 +223,97 @@ export function splitTypingChunks(text: string, burstSize: number): string[] {
   }
   return chunks;
 }
+
+export interface TypingChunk {
+  text: string;
+  /** When true, insert immediately without typing delay or spotlight jump (e.g. pure indentation). */
+  instant: boolean;
+}
+
+/**
+ * Returns true when every deletion and insertion in `plan` consists exclusively
+ * of whitespace (such as trailing spaces on empty lines).
+ */
+export function isWhitespaceOnlyPlan(oldText: string, plan: DiffPlan): boolean {
+  const allDeletesWhitespace = plan.deletions.every(
+    (del) => oldText.slice(del.start, del.end).trim().length === 0
+  );
+  const allInsertsWhitespace = plan.insertions.every((ins) => ins.text.trim().length === 0);
+  return allDeletesWhitespace && allInsertsWhitespace;
+}
+
+/**
+ * Splits inserted text into natural typing chunks:
+ * - Leading indentation and runs of blank lines are applied instantly (like editor auto-indent).
+ * - A newline followed by indentation before visible code is grouped into a single step.
+ * - Visible code characters are grouped by `burstSize` without splitting surrogate pairs.
+ */
+export function splitSmartTypingChunks(text: string, burstSize: number): TypingChunk[] {
+  if (!text) {
+    return [];
+  }
+  if (text.trim().length === 0) {
+    return [{ text, instant: true }];
+  }
+
+  const safeBurst = Math.max(1, Math.floor(burstSize));
+  const result: TypingChunk[] = [];
+  let i = 0;
+
+  while (i < text.length) {
+    // 1. Handle newlines + following indentation as atomic auto-indent jumps.
+    if (text[i] === '\r' || text[i] === '\n') {
+      const start = i;
+      if (text[i] === '\r' && text[i + 1] === '\n') {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
+        i += 1;
+      }
+      // If another newline follows immediately (blank line) or we're at the end,
+      // apply instantly so we never visibly "enter, enter, enter" across blank space.
+      const nextChar = text[i];
+      const isBlankOrTrailing =
+        nextChar === undefined || nextChar === '\r' || nextChar === '\n';
+      result.push({ text: text.slice(start, i), instant: isBlankOrTrailing });
+      continue;
+    }
+
+    // 2. Leading horizontal whitespace at the very start of the insertion applies instantly.
+    if (i === 0 && (text[i] === ' ' || text[i] === '\t')) {
+      const start = i;
+      while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
+        i += 1;
+      }
+      result.push({ text: text.slice(start, i), instant: true });
+      continue;
+    }
+
+    // 3. Collect visible text run up to the next newline.
+    const runStart = i;
+    while (i < text.length && text[i] !== '\r' && text[i] !== '\n') {
+      i += 1;
+    }
+    const run = text.slice(runStart, i);
+
+    // Trim trailing spaces at the end of a line into an instant chunk.
+    let visibleEnd = run.length;
+    while (visibleEnd > 0 && (run[visibleEnd - 1] === ' ' || run[visibleEnd - 1] === '\t')) {
+      visibleEnd -= 1;
+    }
+
+    if (visibleEnd > 0) {
+      const visibleParts = splitTypingChunks(run.slice(0, visibleEnd), safeBurst);
+      for (const part of visibleParts) {
+        result.push({ text: part, instant: false });
+      }
+    }
+    if (visibleEnd < run.length) {
+      result.push({ text: run.slice(visibleEnd), instant: true });
+    }
+  }
+
+  return result;
+}

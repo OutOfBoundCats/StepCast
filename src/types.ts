@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 
-export type StepAction = 'edit' | 'createFile';
+export type StepAction = 'edit' | 'createFile' | 'runCommand';
 
 export interface CursorPosition {
   line: number;
@@ -15,6 +15,8 @@ export interface StepCastStep {
   content: string;
   cursor: CursorPosition;
   scrollLine: number;
+  command?: string;
+  cwd?: string;
 }
 
 export interface StepCastSession {
@@ -36,10 +38,14 @@ export interface StepCastConfig {
   typingSpeedMs: number;
   autoPlayDelayMs: number;
   autoRecordFileCreation: boolean;
+  autoRecordTerminalCommands: boolean;
+  highlightTerminalCommand: boolean;
+  commandHighlightPauseMs: number;
   showFileCreationToast: boolean;
   fileHighlightDurationMs: number;
   focusHighlight: boolean;
   focusDimOpacity: string;
+  focusHighlightDurationMs: number;
   silentPlayback: boolean;
 }
 
@@ -50,16 +56,22 @@ export function getStepCastConfig(): StepCastConfig {
   const typingSpeedMs = Math.max(1, cfg.get<number>('typingSpeedMs', 12));
   const autoPlayDelayMs = Math.max(0, cfg.get<number>('autoPlayDelayMs', 1000));
   const fileHighlightDurationMs = Math.max(0, cfg.get<number>('fileHighlightDurationMs', 2000));
+  const commandHighlightPauseMs = Math.max(0, cfg.get<number>('commandHighlightPauseMs', 450));
+  const focusHighlightDurationMs = Math.max(0, cfg.get<number>('focusHighlightDurationMs', 3000));
 
   return {
     playbackMode,
     typingSpeedMs,
     autoPlayDelayMs,
     autoRecordFileCreation: cfg.get<boolean>('autoRecordFileCreation', true),
+    autoRecordTerminalCommands: cfg.get<boolean>('autoRecordTerminalCommands', true),
+    highlightTerminalCommand: cfg.get<boolean>('highlightTerminalCommand', true),
+    commandHighlightPauseMs,
     showFileCreationToast: cfg.get<boolean>('showFileCreationToast', true),
     fileHighlightDurationMs,
     focusHighlight: cfg.get<boolean>('focusHighlight', true),
     focusDimOpacity: cfg.get<string>('focusDimOpacity', '0.35'),
+    focusHighlightDurationMs,
     silentPlayback: cfg.get<boolean>('silentPlayback', true),
   };
 }

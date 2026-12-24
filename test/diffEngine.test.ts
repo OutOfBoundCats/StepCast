@@ -5,7 +5,9 @@ import {
   chooseBurstSize,
   computeChangedLines,
   computeDiffPlan,
+  isWhitespaceOnlyPlan,
   normalizeLineEndings,
+  splitSmartTypingChunks,
   splitTypingChunks,
 } from '../src/diffEngine.ts';
 
@@ -74,4 +76,32 @@ test('chooseBurstSize scales with insertion size', () => {
 test('normalizeLineEndings converts cleanly between LF and CRLF', () => {
   assert.equal(normalizeLineEndings('a\r\nb\rc\n', '\n'), 'a\nb\nc\n');
   assert.equal(normalizeLineEndings('a\nb\n', '\r\n'), 'a\r\nb\r\n');
+});
+
+test('isWhitespaceOnlyPlan detects pure-whitespace steps vs real code edits', () => {
+  const oldBlank = 'public class Main {\n\n\n}\n';
+  const newIndentedBlanks = 'public class Main {\n        \n        \n}\n';
+  const planBlank = computeDiffPlan(oldBlank, newIndentedBlanks);
+  assert.equal(isWhitespaceOnlyPlan(oldBlank, planBlank), true);
+
+  const newWithCode = 'public class Main {\n    int x = 1;\n}\n';
+  const planCode = computeDiffPlan(oldBlank, newWithCode);
+  assert.equal(isWhitespaceOnlyPlan(oldBlank, planCode), false);
+});
+
+test('splitSmartTypingChunks makes blank lines and leading indentation instant while keeping exact text', () => {
+  const sample = '        for (int i = 0; i < 3; i++) {\n\n            print(i);\n        }\n';
+  const chunks = splitSmartTypingChunks(sample, 1);
+  assert.equal(chunks.map((c) => c.text).join(''), sample);
+
+  // Leading indentation is applied in one instant chunk.
+  assert.deepEqual(chunks[0], { text: '        ', instant: true });
+  // Pure blank line newline is instant; newline + indentation before code is grouped.
+  const blankNewline = chunks.find((c) => c.text === '\n' && c.instant);
+  assert.ok(blankNewline);
+  const autoIndentJump = chunks.find((c) => c.text === '\n            ' && !c.instant);
+  assert.ok(autoIndentJump);
+
+  // Pure whitespace insertion becomes a single instant chunk.
+  assert.deepEqual(splitSmartTypingChunks('        ', 1), [{ text: '        ', instant: true }]);
 });

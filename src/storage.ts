@@ -41,13 +41,43 @@ function normalizeSession(raw: unknown): StepCastSession | null {
   if (Array.isArray(obj.steps)) {
     for (let i = 0; i < obj.steps.length; i++) {
       const item = obj.steps[i] as Record<string, unknown> | null;
-      if (!item || typeof item !== 'object' || typeof item.filePath !== 'string') {
+      if (!item || typeof item !== 'object') {
+        continue;
+      }
+
+      const action =
+        item.action === 'createFile'
+          ? 'createFile'
+          : item.action === 'runCommand'
+            ? 'runCommand'
+            : 'edit';
+
+      if (action === 'runCommand') {
+        if (typeof item.command !== 'string' || !item.command.trim()) {
+          continue;
+        }
+        const trimmedCmd = item.command.trim();
+        steps.push({
+          id: typeof item.id === 'string' ? item.id : `step-${i + 1}`,
+          action: 'runCommand',
+          label: typeof item.label === 'string' ? item.label : `Run: ${trimmedCmd}`,
+          filePath: typeof item.filePath === 'string' ? item.filePath : '',
+          content: '',
+          cursor: { line: 0, character: 0 },
+          scrollLine: 0,
+          command: trimmedCmd,
+          ...(typeof item.cwd === 'string' && item.cwd.trim() ? { cwd: item.cwd.trim() } : {}),
+        });
+        continue;
+      }
+
+      if (typeof item.filePath !== 'string') {
         continue;
       }
       const cursorObj = item.cursor as Record<string, unknown> | undefined;
       steps.push({
         id: typeof item.id === 'string' ? item.id : `step-${i + 1}`,
-        action: item.action === 'createFile' ? 'createFile' : 'edit',
+        action,
         label: typeof item.label === 'string' ? item.label : `Step ${i + 1}`,
         filePath: item.filePath,
         content: typeof item.content === 'string' ? item.content : '',
@@ -134,6 +164,43 @@ export class SessionStorage {
     }
     const segments = filePath.split('/').filter((s) => s.length > 0);
     return vscode.Uri.joinPath(root, ...segments);
+  }
+
+  /**
+   * Converts a directory URI into a workspace-relative POSIX path.
+   * Returns `undefined` when the directory is the workspace root itself (so JSON stays concise).
+   */
+  toSessionDirectoryPath(uri: vscode.Uri): string | undefined {
+    const root = this.getWorkspaceRoot();
+    if (!root) {
+      return uri.scheme === 'file' ? uri.fsPath : undefined;
+    }
+
+    const relative = path.relative(root.fsPath, uri.fsPath);
+    if (!relative || relative === '.') {
+      return undefined;
+    }
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      return uri.fsPath;
+    }
+    return relative.split(path.sep).join('/');
+  }
+
+  /**
+   * Resolves a stored command `cwd` back to an absolute filesystem path.
+   */
+  resolveDirectoryPath(cwd?: string): string {
+    const root = this.getWorkspaceRoot();
+    if (!cwd) {
+      return root?.fsPath ?? process.cwd();
+    }
+    if (path.isAbsolute(cwd)) {
+      return cwd;
+    }
+    if (!root) {
+      return path.resolve(cwd);
+    }
+    return path.resolve(root.fsPath, cwd);
   }
 
   static isIgnoredPath(posixPath: string): boolean {

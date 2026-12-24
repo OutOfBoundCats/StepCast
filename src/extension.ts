@@ -5,6 +5,7 @@ import { Player } from './player';
 import { Recorder } from './recorder';
 import { StatusBarController } from './statusBar';
 import { sanitizeSessionName, SessionStorage } from './storage';
+import { StepCastTerminal } from './terminalPlayer';
 import { StepCastSession } from './types';
 
 interface SessionQuickPickItem extends vscode.QuickPickItem {
@@ -22,8 +23,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const fileHighlighter = new FileHighlighter();
   const focusDecorator = new FocusDecorator();
   const statusBar = new StatusBarController();
+  const terminalPlayer = new StepCastTerminal();
   const recorder = new Recorder(storage);
-  const player = new Player(storage, recorder, fileHighlighter, focusDecorator, statusBar);
+  const player = new Player(
+    storage,
+    recorder,
+    fileHighlighter,
+    focusDecorator,
+    statusBar,
+    terminalPlayer
+  );
 
   const syncStatusBar = () => {
     const session = recorder.getActiveSession();
@@ -48,8 +57,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
   };
 
-  recorder.onDidChangeState(syncStatusBar);
-  player.onDidChangeState(syncStatusBar);
+  context.subscriptions.push(
+    recorder.onDidChangeState(syncStatusBar),
+    recorder.onDidCaptureStep((step) => {
+      statusBar.showTransient(`Captured ${step.id}: ${step.label}`, 'info', 2200);
+    }),
+    player.onDidChangeState(syncStatusBar)
+  );
 
   const createNewSession = async (): Promise<StepCastSession | undefined> => {
     const rawName = await vscode.window.showInputBox({
@@ -235,6 +249,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     fileHighlighter,
     focusDecorator,
     statusBar,
+    terminalPlayer,
     recorder,
     player
   );
@@ -296,6 +311,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
 
+    vscode.commands.registerCommand('stepcast.recordTerminalCommand', async () => {
+      if (!recorder.getActiveSession()) {
+        const created = await selectSessionCommand();
+        if (!created) {
+          return;
+        }
+      }
+
+      const command = await vscode.window.showInputBox({
+        title: 'StepCast: Record Terminal Command',
+        prompt: 'Enter a shell command to record as a StepCast step',
+        placeHolder: 'javac Main.java && java Main',
+        validateInput: (value) => (value.trim() ? undefined : 'Please enter a command.'),
+      });
+
+      if (!command) {
+        return;
+      }
+
+      const step = await recorder.recordTerminalCommand(command);
+      if (step) {
+        syncStatusBar();
+      }
+    }),
+
     vscode.commands.registerCommand('stepcast.updateStep', async () => {
       const stepIndex = player.getCurrentStepIndex();
       const result = await recorder.updateStep(stepIndex);
@@ -331,6 +371,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             3000
           );
           break;
+        case 'command-step': {
+          const edited = await vscode.window.showInputBox({
+            title: `StepCast: Update ${result.step.id}`,
+            prompt: 'Edit the recorded terminal command',
+            value: result.step.command ?? '',
+            validateInput: (value) => (value.trim() ? undefined : 'Please enter a command.'),
+          });
+          if (edited) {
+            const updated = await recorder.updateCommandStep(stepIndex, edited);
+            if (updated) {
+              syncStatusBar();
+              statusBar.showTransient(`Updated ${updated.id}`, 'info', 2000);
+            }
+          }
+          break;
+        }
       }
     }),
 
