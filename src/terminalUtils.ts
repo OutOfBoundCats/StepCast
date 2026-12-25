@@ -7,6 +7,8 @@ export const ANSI_CMD_HIGHLIGHT = '\x1b[1;30;103m';
 export const ANSI_ERROR_BADGE = '\x1b[1;31m';
 export const ANSI_WARN = '\x1b[33m';
 
+export const DEFAULT_PROMPT_TEMPLATE = '➜ {dir} ';
+
 /**
  * Formats a concise step label for a recorded terminal command.
  */
@@ -27,16 +29,37 @@ export function normalizeTerminalOutput(chunk: string): string {
 }
 
 /**
- * Builds the styled prompt prefix and returns both the ANSI string and its
- * visible character width (used for wrapped-line cursor calculations).
+ * Builds the styled prompt prefix using a clean customizable template
+ * (supports `{dir}` for folder basename and `{cwd}` for workspace-relative path,
+ * never exposing OS usernames or absolute home paths by default) and returns both
+ * the ANSI string and its visible character width.
  */
-export function buildPrompt(cwd: string): { ansi: string; visibleLength: number } {
+export function buildPrompt(
+  cwd: string,
+  template: string = DEFAULT_PROMPT_TEMPLATE,
+  relativeCwd?: string
+): { ansi: string; visibleLength: number } {
   const normalized = cwd.replace(/[\\/]+$/, '');
   const dirName = path.basename(normalized) || normalized || '~';
-  const ansi = `${ANSI_PROMPT_ARROW} ${ANSI_PROMPT_DIR}${dirName}${ANSI_RESET} `;
-  // Visible string: "➜ <dirName> "
-  const visibleLength = 2 + dirName.length + 1;
-  return { ansi, visibleLength };
+  const relDisplay = relativeCwd?.trim() ? relativeCwd.trim() : dirName;
+
+  const effectiveTemplate = template.length > 0 ? template : DEFAULT_PROMPT_TEMPLATE;
+
+  // Compute exact visible string (without ANSI codes) for cursor wrap calculations.
+  const visibleText = effectiveTemplate
+    .replace(/\{dir\}/g, dirName)
+    .replace(/\{cwd\}/g, relDisplay);
+
+  // Style leading `➜` and `{dir}`/`{cwd}` tokens nicely while preserving custom static prompts.
+  let ansi = effectiveTemplate
+    .replace(/\{dir\}/g, `${ANSI_PROMPT_DIR}${dirName}${ANSI_RESET}`)
+    .replace(/\{cwd\}/g, `${ANSI_PROMPT_DIR}${relDisplay}${ANSI_RESET}`);
+
+  if (ansi.startsWith('➜')) {
+    ansi = `${ANSI_PROMPT_ARROW}${ansi.slice(1)}`;
+  }
+
+  return { ansi, visibleLength: visibleText.length };
 }
 
 /**

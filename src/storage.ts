@@ -1,10 +1,22 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { StepCastSession, StepCastStep } from './types';
+import { LineRange, StepAction, StepCastSession, StepCastStep } from './types';
+import { isIgnoredStepCastPath } from './workspaceCleaner';
 
 const STEPCAST_DIR_SEGMENTS = ['.vscode', 'stepcast'] as const;
 const GLOBAL_STATE_KEY = 'stepcast.sessions';
 const LAST_SESSION_KEY = 'stepcast.lastSession';
+
+const VALID_ACTIONS = new Set<StepAction>([
+  'edit',
+  'createFile',
+  'createFolder',
+  'renameFile',
+  'deleteFile',
+  'runCommand',
+  'spotlight',
+  'closeTab',
+]);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
@@ -19,7 +31,30 @@ export function sanitizeSessionName(rawName: string): string {
   return cleaned;
 }
 
-function normalizeSession(raw: unknown): StepCastSession | null {
+function parseLineRange(raw: unknown): LineRange | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.startLine !== 'number' || typeof obj.endLine !== 'number') {
+    return undefined;
+  }
+  const startLine = Math.max(0, Math.floor(obj.startLine));
+  const endLine = Math.max(startLine, Math.floor(obj.endLine));
+  return { startLine, endLine };
+}
+
+function normalizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const list = raw
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.replace(/^\/+/, ''));
+  return Array.from(new Set(list)).sort();
+}
+
+export function normalizeSession(raw: unknown): StepCastSession | null {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
@@ -45,12 +80,12 @@ function normalizeSession(raw: unknown): StepCastSession | null {
         continue;
       }
 
-      const action =
-        item.action === 'createFile'
-          ? 'createFile'
-          : item.action === 'runCommand'
-            ? 'runCommand'
-            : 'edit';
+      const rawAction = typeof item.action === 'string' ? (item.action as StepAction) : 'edit';
+      const action: StepAction = VALID_ACTIONS.has(rawAction) ? rawAction : 'edit';
+      const chapterTitle =
+        typeof item.chapterTitle === 'string' && item.chapterTitle.trim()
+          ? item.chapterTitle.trim()
+          : undefined;
 
       if (action === 'runCommand') {
         if (typeof item.command !== 'string' || !item.command.trim()) {
@@ -67,14 +102,22 @@ function normalizeSession(raw: unknown): StepCastSession | null {
           scrollLine: 0,
           command: trimmedCmd,
           ...(typeof item.cwd === 'string' && item.cwd.trim() ? { cwd: item.cwd.trim() } : {}),
+          ...(item.clearBefore === true ? { clearBefore: true } : {}),
+          ...(chapterTitle ? { chapterTitle } : {}),
         });
         continue;
       }
 
-      if (typeof item.filePath !== 'string') {
+      if (typeof item.filePath !== 'string' || !item.filePath.trim()) {
         continue;
       }
+
+      if (action === 'renameFile' && (typeof item.oldFilePath !== 'string' || !item.oldFilePath.trim())) {
+        continue;
+      }
+
       const cursorObj = item.cursor as Record<string, unknown> | undefined;
+      const highlightRange = parseLineRange(item.highlightRange);
       steps.push({
         id: typeof item.id === 'string' ? item.id : `step-${i + 1}`,
         action,
@@ -86,14 +129,24 @@ function normalizeSession(raw: unknown): StepCastSession | null {
           character: typeof cursorObj?.character === 'number' ? cursorObj.character : 0,
         },
         scrollLine: typeof item.scrollLine === 'number' ? item.scrollLine : 0,
+        ...(action === 'renameFile' && typeof item.oldFilePath === 'string'
+          ? { oldFilePath: item.oldFilePath }
+          : {}),
+        ...(action === 'spotlight' && highlightRange ? { highlightRange } : {}),
+        ...(chapterTitle ? { chapterTitle } : {}),
       });
     }
   }
+
+  const baselineFiles = normalizeStringArray(obj.baselineFiles);
+  const baselineDirs = normalizeStringArray(obj.baselineDirs);
 
   return {
     name: obj.name,
     createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString(),
     initialStates,
+    ...(baselineFiles ? { baselineFiles } : {}),
+    ...(baselineDirs ? { baselineDirs } : {}),
     steps,
   };
 }
@@ -204,20 +257,52 @@ export class SessionStorage {
   }
 
   static isIgnoredPath(posixPath: string): boolean {
-    const normalized = posixPath.replace(/^\/+/, '');
-    if (
-      normalized === '.vscode/stepcast' ||
-      normalized.startsWith('.vscode/stepcast/')
-    ) {
-      return true;
+    return isIgnoredStepCastPath(posixPath);
+  }
+
+  /**
+   * Scans the current workspace root in parallel and returns sorted workspace-relative
+   * POSIX lists of all non-ignored files and directories for clean-room reset baselines.
+   */
+  async scanWorkspaceSnapshot(): Promise<{ files: string[]; dirs: string[] }> {
+    const root = this.getWorkspaceRoot();
+    if (!root) {
+      return { files: [], dirs: [] };
     }
-    const segments = normalized.split('/');
-    for (const seg of segments) {
-      if (seg === '.git' || seg === 'node_modules') {
-        return true;
+
+    const files: string[] = [];
+    const dirs: string[] = [];
+
+    const walk = async (dirUri: vscode.Uri, relPrefix: string): Promise<void> => {
+      let entries: [string, vscode.FileType][];
+      try {
+        entries = await vscode.workspace.fs.readDirectory(dirUri);
+      } catch {
+        return;
       }
-    }
-    return false;
+
+      const subTasks: Promise<void>[] = [];
+      for (const [name, fileType] of entries) {
+        const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+        if (isIgnoredStepCastPath(relPath)) {
+          continue;
+        }
+        if ((fileType & vscode.FileType.Directory) !== 0) {
+          dirs.push(relPath);
+          subTasks.push(walk(vscode.Uri.joinPath(dirUri, name), relPath));
+        } else if ((fileType & vscode.FileType.File) !== 0) {
+          files.push(relPath);
+        }
+      }
+      if (subTasks.length > 0) {
+        await Promise.all(subTasks);
+      }
+    };
+
+    await walk(root, '');
+    files.sort();
+    dirs.sort();
+    return { files, dirs };
   }
 
   async listSessions(): Promise<StepCastSession[]> {

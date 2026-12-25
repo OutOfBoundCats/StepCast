@@ -317,3 +317,94 @@ export function splitSmartTypingChunks(text: string, burstSize: number): TypingC
 
   return result;
 }
+
+const BOILERPLATE_LINE_RE = /^\s*(import\s|export\s+\*?\s*from\s|package\s|using\s|#include\s|from\s+\S+\s+import\s)/;
+
+/**
+ * Updates `writtenLines` with the 0-based line indices written or inserted by a
+ * single typing chunk so live focus highlighting cumulatively covers every line
+ * typed so far in the current step.
+ */
+export function recordTypedChunkLines(
+  writtenLines: Set<number>,
+  insertLine: number,
+  insertChar: number,
+  caretLine: number,
+  chunk: TypingChunk,
+  isLastChunkOfInsertion: boolean
+): void {
+  const startsWithNewline = chunk.text.startsWith('\n') || chunk.text.startsWith('\r');
+
+  if (startsWithNewline) {
+    const firstInsertedLine = insertChar === 0 ? insertLine : insertLine + 1;
+    for (let line = firstInsertedLine; line < caretLine; line++) {
+      writtenLines.add(line);
+    }
+    if (!chunk.instant || !isLastChunkOfInsertion) {
+      writtenLines.add(caretLine);
+    }
+    return;
+  }
+
+  if (!chunk.instant) {
+    writtenLines.add(caretLine);
+  }
+}
+
+function applyOrganicJitter(ms: number, randomFn: () => number): number {
+  // ±25% organic jitter around the target delay.
+  const jitter = 0.75 + Math.min(1, Math.max(0, randomFn())) * 0.5;
+  return Math.max(1, Math.round(ms * jitter));
+}
+
+/**
+ * Computes a natural per-chunk typing delay in milliseconds.
+ * When `naturalCadence` is enabled:
+ * - Boilerplate lines (imports/package headers) type faster (~55% base speed).
+ * - Line breaks and block/statement terminators (`;`, `{`, `}`) pause slightly longer.
+ * - Regular characters get gentle ±25% organic variance so typing feels smooth rather than robotic.
+ */
+export function computeChunkDelayMs(
+  chunkText: string,
+  baseSpeedMs: number,
+  naturalCadence: boolean,
+  lineText = '',
+  randomFn: () => number = Math.random
+): number {
+  const safeBase = Math.max(1, baseSpeedMs);
+  if (!naturalCadence) {
+    return safeBase;
+  }
+
+  let multiplier = 1;
+  if (chunkText.includes('\n') || chunkText.includes('\r')) {
+    multiplier = 2.2;
+  } else if (/[;{}]$/.test(chunkText)) {
+    multiplier = 1.65;
+  } else if (/[,:=()]$/.test(chunkText)) {
+    multiplier = 1.25;
+  } else if (BOILERPLATE_LINE_RE.test(lineText)) {
+    multiplier = 0.55;
+  }
+
+  return applyOrganicJitter(safeBase * multiplier, randomFn);
+}
+
+/**
+ * Computes the wait time in milliseconds between two lines during typing playback.
+ * - When `lineDelayMs > 0`, pauses for `lineDelayMs` (with ±25% organic variance when `naturalCadence` is enabled).
+ * - When `lineDelayMs <= 0`, falls back to the default newline beat derived from `baseSpeedMs`.
+ */
+export function computeLineDelayMs(
+  lineDelayMs: number,
+  baseSpeedMs: number,
+  naturalCadence: boolean,
+  randomFn: () => number = Math.random
+): number {
+  if (lineDelayMs > 0) {
+    return naturalCadence
+      ? applyOrganicJitter(lineDelayMs, randomFn)
+      : Math.round(lineDelayMs);
+  }
+  return computeChunkDelayMs('\n', baseSpeedMs, naturalCadence, '', randomFn);
+}

@@ -1,13 +1,14 @@
 import { ChildProcess, spawn } from 'child_process';
 import * as vscode from 'vscode';
 import { cancellableDelay } from './asyncUtils';
-import { chooseBurstSize, splitTypingChunks } from './diffEngine';
+import { chooseBurstSize, computeChunkDelayMs, splitTypingChunks } from './diffEngine';
 import {
   ANSI_ERROR_BADGE,
   ANSI_RESET,
   ANSI_WARN,
   buildHighlightRedrawSequence,
   buildPrompt,
+  DEFAULT_PROMPT_TEMPLATE,
   normalizeTerminalOutput,
 } from './terminalUtils';
 import { PlaybackMode } from './types';
@@ -17,7 +18,11 @@ export const STEPCAST_TERMINAL_NAME = 'StepCast';
 export interface PlayCommandOptions {
   command: string;
   cwd: string;
+  relativeCwd?: string;
+  promptTemplate?: string;
+  clearBefore?: boolean;
   typingSpeedMs: number;
+  naturalTypingCadence?: boolean;
   playbackMode: PlaybackMode;
   highlightCommand: boolean;
   highlightPauseMs: number;
@@ -27,8 +32,8 @@ export interface PlayCommandOptions {
 
 /**
  * Dedicated Pseudoterminal owned by StepCast for replaying recorded terminal
- * commands with simulated typing, post-typing command highlighting, and real
- * live command execution (preserving real exceptions, stack traces, and ANSI colors).
+ * commands with simulated typing, post-typing command highlighting, customizable
+ * clean prompts, auto-collapse support, and real live command execution.
  */
 export class StepCastTerminal implements vscode.Disposable {
   private terminal: vscode.Terminal | undefined;
@@ -37,6 +42,7 @@ export class StepCastTerminal implements vscode.Disposable {
   private openReadyPromise: Promise<void> | undefined;
   private columns = 100;
   private hasOutput = false;
+  private panelShownByStepCast = false;
   private activeChild: ChildProcess | undefined;
   private killedActiveChild = false;
   private readonly closeListener: vscode.Disposable;
@@ -54,8 +60,28 @@ export class StepCastTerminal implements vscode.Disposable {
     return this.activeChild !== undefined;
   }
 
+  isPanelVisible(): boolean {
+    return this.panelShownByStepCast && this.terminal !== undefined;
+  }
+
   stopRunningCommand(): void {
     this.killRunningProcess();
+  }
+
+  /**
+   * Collapses the VS Code bottom panel when returning to code editing steps so
+   * the editor gets full vertical real estate on screen recordings.
+   */
+  async hidePanelIfShown(): Promise<void> {
+    if (!this.panelShownByStepCast) {
+      return;
+    }
+    this.panelShownByStepCast = false;
+    try {
+      await vscode.commands.executeCommand('workbench.action.closePanel');
+    } catch {
+      // Ignore if panel is already closed.
+    }
   }
 
   clear(): void {
@@ -79,12 +105,19 @@ export class StepCastTerminal implements vscode.Disposable {
       return;
     }
 
-    if (this.hasOutput) {
+    if (options.clearBefore) {
+      this.writeEmitter.fire('\x1b[2J\x1b[3J\x1b[H');
+      this.hasOutput = false;
+    } else if (this.hasOutput) {
       this.writeEmitter.fire('\r\n');
     }
     this.hasOutput = true;
 
-    const prompt = buildPrompt(options.cwd);
+    const prompt = buildPrompt(
+      options.cwd,
+      options.promptTemplate ?? DEFAULT_PROMPT_TEMPLATE,
+      options.relativeCwd
+    );
     const command = options.command;
     const printableCommand = normalizeTerminalOutput(command);
 
@@ -108,7 +141,12 @@ export class StepCastTerminal implements vscode.Disposable {
         }
         this.writeEmitter.fire(normalizeTerminalOutput(chunk));
         typedLength += chunk.length;
-        await cancellableDelay(options.typingSpeedMs, options.signal);
+        const delayMs = computeChunkDelayMs(
+          chunk,
+          options.typingSpeedMs,
+          options.naturalTypingCadence ?? true
+        );
+        await cancellableDelay(delayMs, options.signal);
       }
 
       if (options.signal.aborted) {
@@ -152,6 +190,7 @@ export class StepCastTerminal implements vscode.Disposable {
   private async ensureOpen(): Promise<void> {
     if (this.terminal && this.openReadyPromise) {
       this.terminal.show(true);
+      this.panelShownByStepCast = true;
       await this.openReadyPromise;
       return;
     }
@@ -204,6 +243,7 @@ export class StepCastTerminal implements vscode.Disposable {
       iconPath: new vscode.ThemeIcon('play-circle'),
     });
     this.terminal.show(true);
+    this.panelShownByStepCast = true;
 
     // Wait for VS Code to initialize the Pseudoterminal (with a short safety cap).
     await Promise.race([this.openReadyPromise, cancellableDelay(1000)]);
@@ -302,6 +342,7 @@ export class StepCastTerminal implements vscode.Disposable {
     this.writeEmitter?.dispose();
     this.writeEmitter = undefined;
     this.hasOutput = false;
+    this.panelShownByStepCast = false;
   }
 
   dispose(): void {

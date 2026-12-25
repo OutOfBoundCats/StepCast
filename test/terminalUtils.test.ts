@@ -25,6 +25,14 @@ test('buildPrompt extracts basename and computes accurate visible width', () => 
   const prompt = buildPrompt('/home/raj/Projects/test/');
   assert.ok(prompt.ansi.includes('test'));
   assert.equal(prompt.visibleLength, '➜ test '.length);
+
+  const custom = buildPrompt('/home/raj/Projects/test', 'project $ ');
+  assert.equal(custom.ansi, 'project $ ');
+  assert.equal(custom.visibleLength, 'project $ '.length);
+
+  const withCwd = buildPrompt('/home/raj/Projects/test/api', '➜ {cwd} ', 'packages/api');
+  assert.ok(withCwd.ansi.includes('packages/api'));
+  assert.equal(withCwd.visibleLength, '➜ packages/api '.length);
 });
 
 test('buildHighlightRedrawSequence highlights single-line command in place', () => {

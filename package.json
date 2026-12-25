@@ -2,7 +2,7 @@
   "name": "stepcast",
   "displayName": "StepCast",
   "description": "Forward-recording tutorial extension for VS Code — capture clean multi-file checkpoints and replay net diffs with smooth simulated typing.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "stepcast",
   "icon": "images/icon.png",
   "license": "MIT",
@@ -27,22 +27,88 @@
   ],
   "main": "./dist/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "stepcast",
+          "title": "StepCast",
+          "icon": "images/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "stepcast": [
+        {
+          "id": "stepcast.controls",
+          "name": "Controls & Settings",
+          "type": "webview"
+        },
+        {
+          "id": "stepcast.timeline",
+          "name": "Step Timeline"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "stepcast.selectSession",
-        "title": "StepCast: Select / Create Session"
+        "title": "StepCast: Select / Create Session",
+        "icon": "$(list-selection)"
       },
       {
         "command": "stepcast.toggleRecord",
-        "title": "StepCast: Start / Stop Recording"
+        "title": "StepCast: Start / Stop Recording",
+        "icon": "$(record)"
       },
       {
         "command": "stepcast.saveStep",
-        "title": "StepCast: Save Step"
+        "title": "StepCast: Save Step",
+        "icon": "$(add)"
+      },
+      {
+        "command": "stepcast.recordSpotlight",
+        "title": "StepCast: Record Spotlight / Explain Step",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "stepcast.recordCloseTab",
+        "title": "StepCast: Record Close Active Tab",
+        "icon": "$(close)"
       },
       {
         "command": "stepcast.recordTerminalCommand",
-        "title": "StepCast: Record Terminal Command"
+        "title": "StepCast: Record Terminal Command",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "stepcast.captureBaseline",
+        "title": "StepCast: Capture Clean Directory Baseline",
+        "icon": "$(folder-library)"
+      },
+      {
+        "command": "stepcast.toggleStudioMode",
+        "title": "StepCast: Toggle YouTube Studio Mode",
+        "icon": "$(device-camera-video)"
+      },
+      {
+        "command": "stepcast.markChapter",
+        "title": "StepCast: Mark Step as YouTube Chapter",
+        "icon": "$(bookmark)"
+      },
+      {
+        "command": "stepcast.startTakeTimer",
+        "title": "StepCast: Start / Reset Chapter Take Timer",
+        "icon": "$(watch)"
+      },
+      {
+        "command": "stepcast.exportChapters",
+        "title": "StepCast: Export YouTube Chapters",
+        "icon": "$(export)"
+      },
+      {
+        "command": "stepcast.importFromGit",
+        "title": "StepCast: Import Session from Git Commits",
+        "icon": "$(git-commit)"
       },
       {
         "command": "stepcast.updateStep",
@@ -50,25 +116,145 @@
       },
       {
         "command": "stepcast.nextStep",
-        "title": "StepCast: Next Step"
+        "title": "StepCast: Next Step",
+        "icon": "$(debug-step-over)"
       },
       {
         "command": "stepcast.prevStep",
-        "title": "StepCast: Previous Step"
+        "title": "StepCast: Previous Step",
+        "icon": "$(debug-step-back)"
       },
       {
         "command": "stepcast.toggleAutoPlay",
-        "title": "StepCast: Toggle Auto-Play"
+        "title": "StepCast: Toggle Auto-Play",
+        "icon": "$(play)"
       },
       {
         "command": "stepcast.resetToStart",
-        "title": "StepCast: Reset to Start (New Take)"
+        "title": "StepCast: Reset to Start (New Take)",
+        "icon": "$(debug-restart)"
       },
       {
         "command": "stepcast.clearFocus",
         "title": "StepCast: Clear Focus Dimming"
+      },
+      {
+        "command": "stepcast.timeline.jumpToStep",
+        "title": "Jump to Step",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "stepcast.timeline.renameStep",
+        "title": "Rename Step",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "stepcast.timeline.moveStepUp",
+        "title": "Move Step Up",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "stepcast.timeline.moveStepDown",
+        "title": "Move Step Down",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "stepcast.timeline.toggleChapter",
+        "title": "Set / Remove YouTube Chapter",
+        "icon": "$(bookmark)"
+      },
+      {
+        "command": "stepcast.timeline.insertAfter",
+        "title": "Insert New Steps After Here",
+        "icon": "$(insert)"
+      },
+      {
+        "command": "stepcast.timeline.mergeWithNext",
+        "title": "Merge with Next Step",
+        "icon": "$(git-merge)"
+      },
+      {
+        "command": "stepcast.timeline.deleteStep",
+        "title": "Delete Step",
+        "icon": "$(trash)"
       }
     ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "stepcast.selectSession",
+          "when": "view == stepcast.timeline",
+          "group": "navigation@1"
+        },
+        {
+          "command": "stepcast.toggleRecord",
+          "when": "view == stepcast.timeline",
+          "group": "navigation@2"
+        },
+        {
+          "command": "stepcast.resetToStart",
+          "when": "view == stepcast.timeline",
+          "group": "navigation@3"
+        },
+        {
+          "command": "stepcast.toggleStudioMode",
+          "when": "view == stepcast.timeline",
+          "group": "navigation@4"
+        },
+        {
+          "command": "stepcast.exportChapters",
+          "when": "view == stepcast.timeline",
+          "group": "1_tools@1"
+        },
+        {
+          "command": "stepcast.captureBaseline",
+          "when": "view == stepcast.timeline",
+          "group": "1_tools@2"
+        },
+        {
+          "command": "stepcast.importFromGit",
+          "when": "view == stepcast.timeline",
+          "group": "1_tools@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "stepcast.timeline.moveStepUp",
+          "when": "view == stepcast.timeline && (viewItem == stepcastStep || viewItem == stepcastStepMergeable)",
+          "group": "inline@1"
+        },
+        {
+          "command": "stepcast.timeline.moveStepDown",
+          "when": "view == stepcast.timeline && (viewItem == stepcastStep || viewItem == stepcastStepMergeable)",
+          "group": "inline@2"
+        },
+        {
+          "command": "stepcast.timeline.deleteStep",
+          "when": "view == stepcast.timeline && (viewItem == stepcastStep || viewItem == stepcastStepMergeable)",
+          "group": "inline@3"
+        },
+        {
+          "command": "stepcast.timeline.renameStep",
+          "when": "view == stepcast.timeline && (viewItem == stepcastStep || viewItem == stepcastStepMergeable)",
+          "group": "1_edit@1"
+        },
+        {
+          "command": "stepcast.timeline.toggleChapter",
+          "when": "view == stepcast.timeline && (viewItem == stepcastStep || viewItem == stepcastStepMergeable)",
+          "group": "1_edit@2"
+        },
+        {
+          "command": "stepcast.timeline.insertAfter",
+          "when": "view == stepcast.timeline && (viewItem == stepcastStep || viewItem == stepcastStepMergeable)",
+          "group": "1_edit@3"
+        },
+        {
+          "command": "stepcast.timeline.mergeWithNext",
+          "when": "view == stepcast.timeline && viewItem == stepcastStepMergeable",
+          "group": "1_edit@4"
+        }
+      ]
+    },
     "keybindings": [
       {
         "command": "stepcast.selectSession",
@@ -84,6 +270,16 @@
         "command": "stepcast.saveStep",
         "key": "ctrl+alt+c",
         "mac": "cmd+alt+c"
+      },
+      {
+        "command": "stepcast.recordSpotlight",
+        "key": "ctrl+alt+h",
+        "mac": "cmd+alt+h"
+      },
+      {
+        "command": "stepcast.toggleStudioMode",
+        "key": "ctrl+alt+s",
+        "mac": "cmd+alt+s"
       },
       {
         "command": "stepcast.nextStep",
@@ -129,6 +325,17 @@
           "minimum": 1,
           "description": "Delay in milliseconds between typed characters/bursts during simulated typing playback."
         },
+        "stepcast.lineDelayMs": {
+          "type": "number",
+          "default": 120,
+          "minimum": 0,
+          "description": "Wait time in milliseconds between two lines when playback mode is typing (0 uses the default typing speed pause)."
+        },
+        "stepcast.naturalTypingCadence": {
+          "type": "boolean",
+          "default": true,
+          "description": "Add subtle human-like typing rhythm (gentle jitter, brief pauses on newlines/braces, faster imports)."
+        },
         "stepcast.autoPlayDelayMs": {
           "type": "number",
           "default": 1000,
@@ -138,7 +345,49 @@
         "stepcast.autoRecordFileCreation": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically record a createFile step when a new file is created in the workspace during recording."
+          "description": "Automatically record a createFile step when a new file is created in the workspace (via Explorer or external tools/terminal) during recording."
+        },
+        "stepcast.autoRecordFileChanges": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically record folder creations, file renames, and file deletions performed during recording."
+        },
+        "stepcast.openCreatedFile": {
+          "type": "string",
+          "enum": [
+            "smart",
+            "always",
+            "never"
+          ],
+          "default": "smart",
+          "description": "Controls whether createFile steps open the file in the editor after highlighting it in Explorer. 'smart' opens it only if it carries code or is edited/spotlighted in the very next step."
+        },
+        "stepcast.cleanUntrackedOnReset": {
+          "type": "boolean",
+          "default": true,
+          "description": "On Reset to Start / replay, delete any untracked or generated files and empty folders not present in the session's initial directory baseline."
+        },
+        "stepcast.resetExcludeGlobs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".env",
+            ".env.*",
+            "*.vsix"
+          ],
+          "description": "Glob patterns never deleted during clean-room reset (in addition to always-protected .git, node_modules, and .vscode/stepcast)."
+        },
+        "stepcast.resetUseTrash": {
+          "type": "boolean",
+          "default": false,
+          "description": "Move deleted files to the OS trash instead of permanently deleting them during reset and deleteFile replay."
+        },
+        "stepcast.closeStrayTabsOnReset": {
+          "type": "boolean",
+          "default": true,
+          "description": "Close open editor tabs that are not part of the clean session baseline when resetting to start."
         },
         "stepcast.autoRecordTerminalCommands": {
           "type": "boolean",
@@ -156,16 +405,43 @@
           "minimum": 0,
           "description": "Pause in milliseconds after highlighting a typed terminal command before executing it."
         },
+        "stepcast.terminalPromptTemplate": {
+          "type": "string",
+          "default": "➜ {dir} ",
+          "description": "Clean prompt template for the StepCast terminal. Supports {dir} (folder name) and {cwd} (relative path) without leaking OS usernames."
+        },
+        "stepcast.clearTerminalBeforeCommand": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically clear the StepCast terminal before every recorded terminal command."
+        },
+        "stepcast.autoToggleTerminal": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically hide the bottom terminal panel when stepping back to code editing or spotlight steps."
+        },
         "stepcast.showFileCreationToast": {
           "type": "boolean",
           "default": true,
-          "description": "Show a brief auto-dismissing notification when StepCast creates a new file during playback."
+          "description": "Show a brief auto-dismissing notification when StepCast creates, renames, or deletes a file during playback."
         },
         "stepcast.fileHighlightDurationMs": {
           "type": "number",
-          "default": 2000,
+          "default": 2500,
           "minimum": 0,
-          "description": "How long (in milliseconds) to highlight newly created files in the Explorer sidebar."
+          "description": "How long (in milliseconds) to keep newly created/renamed files highlighted in the Explorer sidebar."
+        },
+        "stepcast.fileHighlightHoldMs": {
+          "type": "number",
+          "default": 1100,
+          "minimum": 0,
+          "description": "How long (in milliseconds) to hold focus on the Explorer highlight before opening the file so viewers clearly see it on the left."
+        },
+        "stepcast.fileHighlightBadge": {
+          "type": "string",
+          "default": "+",
+          "maxLength": 2,
+          "description": "1–2 character Explorer badge shown on newly created files/folders (e.g. '+', '★', 'N+')."
         },
         "stepcast.focusHighlight": {
           "type": "boolean",
@@ -181,7 +457,44 @@
           "type": "number",
           "default": 3000,
           "minimum": 0,
-          "description": "How long (in milliseconds) to keep unchanged lines dimmed after a step finishes before revealing the full file. Set to 0 to keep dimmed until cleared manually or the next step."
+          "description": "How long (in milliseconds) to keep unchanged lines dimmed/glowing after a step finishes before revealing the full file. Set to 0 to keep until cleared manually or the next step."
+        },
+        "stepcast.focusLineGlow": {
+          "type": "boolean",
+          "default": true,
+          "description": "Apply a subtle background glow and left accent border to newly typed and spotlighted lines."
+        },
+        "stepcast.focusGlowColor": {
+          "type": "string",
+          "default": "rgba(56, 189, 248, 0.12)",
+          "description": "CSS background tint for newly typed and spotlighted lines."
+        },
+        "stepcast.focusGlowBorderColor": {
+          "type": "string",
+          "default": "rgba(56, 189, 248, 0.75)",
+          "description": "CSS left-border accent color for newly typed and spotlighted lines."
+        },
+        "stepcast.suppressIntellisenseDuringTyping": {
+          "type": "boolean",
+          "default": true,
+          "description": "Temporarily suppress autocomplete, parameter hints, and hover popups during typing playback so popups never clutter screen recordings."
+        },
+        "stepcast.autoStudioModeOnPlayback": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically enable YouTube Studio Mode when starting playback."
+        },
+        "stepcast.studioFontSize": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Optional editor font size override while YouTube Studio Mode is active (0 keeps your current font size)."
+        },
+        "stepcast.maxOpenTabs": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Maximum number of open editor tabs kept during playback (0 = unlimited). Automatically closes oldest clean tabs to keep the tab bar uncluttered."
         },
         "stepcast.silentPlayback": {
           "type": "boolean",

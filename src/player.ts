@@ -1,30 +1,40 @@
 import * as vscode from 'vscode';
 import { cancellableDelay } from './asyncUtils';
+import { ChapterTracker } from './chapters';
 import {
   chooseBurstSize,
   computeChangedLines,
+  computeChunkDelayMs,
   computeDiffPlan,
+  computeLineDelayMs,
   isWhitespaceOnlyPlan,
   normalizeLineEndings,
+  recordTypedChunkLines,
   splitSmartTypingChunks,
 } from './diffEngine';
-import { FileHighlighter } from './fileHighlighter';
+import { FileHighlighter, FileHighlightKind } from './fileHighlighter';
 import { FocusDecorator } from './focusDecorator';
 import { Recorder } from './recorder';
 import { StatusBarController } from './statusBar';
 import { SessionStorage } from './storage';
+import { StudioModeController } from './studioMode';
 import { StepCastTerminal } from './terminalPlayer';
-import { CursorPosition, getStepCastConfig, StepCastSession, StepCastStep } from './types';
+import {
+  CursorPosition,
+  getStepCastConfig,
+  StepCastConfig,
+  StepCastSession,
+  StepCastStep,
+} from './types';
+import {
+  CleanRoomPlan,
+  computeCleanRoomPlan,
+  reconstructWorkspaceAtStep,
+  shouldOpenCreatedFile,
+} from './workspaceCleaner';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
-
-interface ReconstructedFileState {
-  exists: boolean;
-  content: string;
-  cursor: CursorPosition;
-  scrollLine: number;
-}
 
 function getDocumentEol(doc: vscode.TextDocument): '\n' | '\r\n' {
   return doc.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
@@ -56,6 +66,9 @@ export class Player implements vscode.Disposable {
   private autoPlayAbortController: AbortController | null = null;
   private autoPlaying = false;
   private lastStepWasWhitespaceOnly = false;
+  private cachedConfig: StepCastConfig | undefined;
+  private readonly configListener: vscode.Disposable;
+  private readonly tabAccessOrder: string[] = [];
   private readonly _onDidChangeState = new vscode.EventEmitter<void>();
 
   readonly onDidChangeState = this._onDidChangeState.event;
@@ -66,8 +79,23 @@ export class Player implements vscode.Disposable {
     private readonly fileHighlighter: FileHighlighter,
     private readonly focusDecorator: FocusDecorator,
     private readonly statusBar: StatusBarController,
-    private readonly terminalPlayer: StepCastTerminal
-  ) {}
+    private readonly terminalPlayer: StepCastTerminal,
+    private readonly studioMode: StudioModeController,
+    private readonly chapterTracker: ChapterTracker
+  ) {
+    this.configListener = vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('stepcast')) {
+        this.cachedConfig = undefined;
+      }
+    });
+  }
+
+  private getLiveConfig(): StepCastConfig {
+    if (!this.cachedConfig) {
+      this.cachedConfig = getStepCastConfig();
+    }
+    return this.cachedConfig;
+  }
 
   getCurrentStepIndex(): number {
     return this.currentStepIndex;
@@ -81,9 +109,6 @@ export class Player implements vscode.Disposable {
     return this.activeAnimationPromise !== null;
   }
 
-  /**
-   * Resets internal playback pointer when switching sessions.
-   */
   onSessionChanged(): void {
     this.stopAutoPlay();
     if (this.activeAbortController) {
@@ -92,7 +117,21 @@ export class Player implements vscode.Disposable {
     }
     this.terminalPlayer.close();
     this.currentStepIndex = -1;
+    this.tabAccessOrder.length = 0;
+    this.chapterTracker.clear();
     this.focusDecorator.clearAll();
+    this._onDidChangeState.fire();
+  }
+
+  clampStepIndex(): void {
+    const session = this.recorder.getActiveSession();
+    if (!session) {
+      this.currentStepIndex = -1;
+      return;
+    }
+    if (this.currentStepIndex >= session.steps.length) {
+      this.currentStepIndex = session.steps.length - 1;
+    }
     this._onDidChangeState.fire();
   }
 
@@ -128,34 +167,143 @@ export class Player implements vscode.Disposable {
 
     this.stopAutoPlay();
     await this.cancelActiveAnimation(false);
-    await this.resetWorkspaceToInitialStates(session);
+    const cleanedCount = await this.resetWorkspaceToInitialStates(session);
+    this.chapterTracker.startTake();
 
     this._onDidChangeState.fire();
-    this.notifyNonSilent('StepCast: Reset to start.', 'info');
+    const detail = cleanedCount > 0 ? ` (cleaned ${cleanedCount} extra items)` : '';
+    this.notifyNonSilent(`StepCast: Reset to start${detail}.`, 'info');
   }
 
-  private async resetWorkspaceToInitialStates(session: StepCastSession): Promise<void> {
+  async jumpToStep(targetIndex: number): Promise<void> {
+    const session = this.recorder.getActiveSession();
+    if (!session) {
+      return;
+    }
+
+    this.stopAutoPlay();
+    await this.cancelActiveAnimation(false);
+    this.recorder.stopRecording();
+
+    const clamped = Math.max(-1, Math.min(targetIndex, session.steps.length - 1));
+    if (clamped === -1) {
+      await this.resetToStart();
+      return;
+    }
+
+    const reconstructed = reconstructWorkspaceAtStep(session, clamped);
+    const config = this.getLiveConfig();
+
+    this.focusDecorator.clearAll();
+    this.fileHighlighter.clearAll();
+    this.focusDecorator.setSuppressAutoClear(true);
+
+    try {
+      await this.recorder.runWithoutTracking(async () => {
+        for (const trackedPath of this.collectAllTrackedFilePaths(session)) {
+          if (!reconstructed.files.has(trackedPath)) {
+            const uri = this.storage.resolveFileUri(trackedPath);
+            await this.closeFileTabsSilently(uri);
+            await this.deleteFileIgnoreMissing(uri, config.resetUseTrash);
+          }
+        }
+
+        for (const folderPath of reconstructed.folders) {
+          try {
+            await vscode.workspace.fs.createDirectory(this.storage.resolveFileUri(folderPath));
+          } catch {
+            // Ignore folder creation failures.
+          }
+        }
+
+        for (const [filePath, entry] of reconstructed.files) {
+          await this.restoreExistingFile(this.storage.resolveFileUri(filePath), entry.content);
+        }
+
+        this.currentStepIndex = clamped;
+        await this.focusStepEditor(session.steps[clamped], config);
+      });
+    } finally {
+      this.focusDecorator.setSuppressAutoClear(false);
+    }
+
+    this._onDidChangeState.fire();
+  }
+
+  private collectAllTrackedFilePaths(session: StepCastSession): Set<string> {
+    const paths = new Set<string>(Object.keys(session.initialStates));
+    for (const step of session.steps) {
+      if (step.filePath && step.action !== 'createFolder' && step.action !== 'runCommand') {
+        paths.add(step.filePath);
+      }
+      if (step.oldFilePath) {
+        paths.add(step.oldFilePath);
+      }
+    }
+    return paths;
+  }
+
+  private async resetWorkspaceToInitialStates(
+    session: StepCastSession,
+    precomputedPlan?: CleanRoomPlan
+  ): Promise<number> {
+    const config = this.getLiveConfig();
     this.recorder.stopRecording();
     this.focusDecorator.clearAll();
     this.fileHighlighter.clearAll();
     this.terminalPlayer.close();
+    this.tabAccessOrder.length = 0;
 
+    let cleanedItems = 0;
     this.focusDecorator.setSuppressAutoClear(true);
     try {
       await this.recorder.runWithoutTracking(async () => {
-        let firstExistingUri: vscode.Uri | undefined;
+        const plan =
+          precomputedPlan ??
+          computeCleanRoomPlan({
+            session,
+            ...(await this.getSnapshotForCleaner()),
+            cleanUntracked: config.cleanUntrackedOnReset,
+            excludeGlobs: config.resetExcludeGlobs,
+          });
 
-        for (const [filePath, initialContent] of Object.entries(session.initialStates)) {
+        for (const filePath of plan.filesToDelete) {
           const uri = this.storage.resolveFileUri(filePath);
-          if (initialContent === null) {
-            await this.closeFileTabsSilently(uri);
-            await this.deleteFileIgnoreMissing(uri);
-          } else {
-            if (!firstExistingUri) {
-              firstExistingUri = uri;
-            }
+          await this.closeFileTabsSilently(uri);
+          if (await this.deleteFileIgnoreMissing(uri, config.resetUseTrash)) {
+            cleanedItems += 1;
+          }
+        }
+
+        let firstExistingUri: vscode.Uri | undefined;
+        const allowedKeepUris = new Set<string>();
+        for (const [filePath, initialContent] of Object.entries(session.initialStates)) {
+          if (typeof initialContent === 'string') {
+            const uri = this.storage.resolveFileUri(filePath);
+            allowedKeepUris.add(uri.toString());
+            firstExistingUri ??= uri;
             await this.restoreExistingFile(uri, initialContent);
           }
+        }
+        if (session.baselineFiles) {
+          for (const baseFile of session.baselineFiles) {
+            allowedKeepUris.add(this.storage.resolveFileUri(baseFile).toString());
+          }
+        }
+
+        for (const dirPath of plan.dirsToPrune) {
+          if (
+            await this.deleteDirectoryIfEmpty(
+              this.storage.resolveFileUri(dirPath),
+              config.resetUseTrash
+            )
+          ) {
+            cleanedItems += 1;
+          }
+        }
+
+        if (config.closeStrayTabsOnReset) {
+          await this.closeStrayTabs(allowedKeepUris);
         }
 
         this.currentStepIndex = -1;
@@ -164,6 +312,7 @@ export class Player implements vscode.Disposable {
           try {
             const doc = await vscode.workspace.openTextDocument(firstExistingUri);
             await vscode.window.showTextDocument(doc, { preview: false });
+            this.recordTabAccess(firstExistingUri);
           } catch {
             // Ignore if opening the first file fails.
           }
@@ -172,18 +321,55 @@ export class Player implements vscode.Disposable {
     } finally {
       this.focusDecorator.setSuppressAutoClear(false);
     }
+
+    return cleanedItems;
   }
 
-  private async needsResetToInitialStates(session: StepCastSession): Promise<boolean> {
+  private async getSnapshotForCleaner(): Promise<{
+    currentFiles: string[];
+    currentDirs: string[];
+  }> {
+    const snapshot = await this.storage.scanWorkspaceSnapshot();
+    return { currentFiles: snapshot.files, currentDirs: snapshot.dirs };
+  }
+
+  /**
+   * Checks whether workspace differs from initialStates/baseline, reusing the computed
+   * CleanRoomPlan so `resetWorkspaceToInitialStates` never scans disk a second time.
+   */
+  private async inspectResetState(
+    session: StepCastSession,
+    config: StepCastConfig
+  ): Promise<{ needed: boolean; plan?: CleanRoomPlan }> {
+    let plan: CleanRoomPlan | undefined;
+
+    if (config.cleanUntrackedOnReset && session.baselineFiles !== undefined) {
+      const snapshot = await this.storage.scanWorkspaceSnapshot();
+      plan = computeCleanRoomPlan({
+        session,
+        currentFiles: snapshot.files,
+        currentDirs: snapshot.dirs,
+        cleanUntracked: true,
+        excludeGlobs: config.resetExcludeGlobs,
+      });
+      if (plan.filesToDelete.length > 0) {
+        return { needed: true, plan };
+      }
+      const existingDirs = new Set(snapshot.dirs);
+      if (plan.dirsToPrune.some((d) => existingDirs.has(d))) {
+        return { needed: true, plan };
+      }
+    }
+
     for (const [filePath, initialContent] of Object.entries(session.initialStates)) {
       const uri = this.storage.resolveFileUri(filePath);
       if (initialContent === null) {
         try {
           await vscode.workspace.fs.stat(uri);
-          return true;
+          return { needed: true, plan };
         } catch {
           if (getOpenTabsForUri(uri).length > 0) {
-            return true;
+            return { needed: true, plan };
           }
         }
       } else {
@@ -191,22 +377,22 @@ export class Player implements vscode.Disposable {
         const openDoc = findOpenDocument(uri);
         if (openDoc) {
           if (normalizeLineEndings(openDoc.getText(), '\n') !== expectedLf) {
-            return true;
+            return { needed: true, plan };
           }
           continue;
         }
         try {
           const bytes = await vscode.workspace.fs.readFile(uri);
-          const actualLf = normalizeLineEndings(decoder.decode(bytes), '\n');
-          if (actualLf !== expectedLf) {
-            return true;
+          if (normalizeLineEndings(decoder.decode(bytes), '\n') !== expectedLf) {
+            return { needed: true, plan };
           }
         } catch {
-          return true;
+          return { needed: true, plan };
         }
       }
     }
-    return false;
+
+    return { needed: false, plan };
   }
 
   async nextStep(options?: { fromAutoPlay?: boolean }): Promise<boolean> {
@@ -220,7 +406,6 @@ export class Player implements vscode.Disposable {
       this.stopAutoPlay();
     }
 
-    // Pressing Next Step mid-animation cancels the typing loop and snaps immediately.
     if (this.isAnimating()) {
       await this.cancelActiveAnimation(true);
       return true;
@@ -240,15 +425,25 @@ export class Player implements vscode.Disposable {
       return false;
     }
 
-    // Starting playback from before step 1: ensure workspace matches initialStates
-    // so re-selecting a session or replaying after recording starts cleanly.
-    if (this.currentStepIndex === -1 && (await this.needsResetToInitialStates(session))) {
-      await this.resetWorkspaceToInitialStates(session);
+    const config = this.getLiveConfig();
+    if (config.autoStudioModeOnPlayback && !this.studioMode.isActive()) {
+      await this.studioMode.enable();
+    }
+
+    if (this.currentStepIndex === -1) {
+      const resetCheck = await this.inspectResetState(session, config);
+      if (resetCheck.needed) {
+        await this.resetWorkspaceToInitialStates(session, resetCheck.plan);
+      }
+      if (!this.chapterTracker.isRunning()) {
+        this.chapterTracker.startTake();
+      }
     }
 
     this.currentStepIndex += 1;
     this.lastStepWasWhitespaceOnly = false;
     const step = session.steps[this.currentStepIndex];
+    this.chapterTracker.recordStepReached(step);
     this._onDidChangeState.fire();
 
     const controller = new AbortController();
@@ -259,12 +454,42 @@ export class Player implements vscode.Disposable {
       this.focusDecorator.setSuppressAutoClear(true);
       try {
         await this.recorder.runWithoutTracking(async () => {
-          if (step.action === 'createFile') {
-            await this.playCreateFileStep(step, controller.signal);
-          } else if (step.action === 'runCommand') {
-            await this.playRunCommandStep(step, controller.signal);
-          } else {
-            await this.playEditStep(step, controller.signal);
+          if (step.action !== 'runCommand' && config.autoToggleTerminal) {
+            await this.terminalPlayer.hidePanelIfShown();
+          }
+
+          switch (step.action) {
+            case 'createFile':
+              await this.playCreateFileStep(
+                session,
+                this.currentStepIndex,
+                step,
+                config,
+                controller.signal
+              );
+              break;
+            case 'createFolder':
+              await this.playCreateFolderStep(step, config, controller.signal);
+              break;
+            case 'renameFile':
+              await this.playRenameFileStep(step, config, controller.signal);
+              break;
+            case 'deleteFile':
+              await this.playDeleteFileStep(step, config, controller.signal);
+              break;
+            case 'runCommand':
+              await this.playRunCommandStep(step, config, controller.signal);
+              break;
+            case 'spotlight':
+              await this.playSpotlightStep(step, config);
+              break;
+            case 'closeTab':
+              await this.closeFileTabsSilently(this.storage.resolveFileUri(step.filePath));
+              break;
+            case 'edit':
+            default:
+              await this.playEditStep(step, config, controller.signal);
+              break;
           }
         });
       } finally {
@@ -279,8 +504,6 @@ export class Player implements vscode.Disposable {
     this.activeAnimationPromise = runPromise;
     await runPromise;
 
-    // For manual stepping, seamlessly roll past whitespace-only steps so one
-    // keypress always produces a visible change.
     if (
       !options?.fromAutoPlay &&
       this.lastStepWasWhitespaceOnly &&
@@ -312,7 +535,9 @@ export class Player implements vscode.Disposable {
     }
 
     const leavingStep = session.steps[this.currentStepIndex];
-    this.currentStepIndex -= 1;
+    const targetIndex = this.currentStepIndex - 1;
+    const config = this.getLiveConfig();
+    this.currentStepIndex = targetIndex;
     this.focusDecorator.clearAll();
 
     this.focusDecorator.setSuppressAutoClear(true);
@@ -320,48 +545,53 @@ export class Player implements vscode.Disposable {
       await this.recorder.runWithoutTracking(async () => {
         if (leavingStep.action === 'runCommand') {
           this.terminalPlayer.clear();
-        } else {
-          const prevState = this.reconstructFileStateAt(
-            session,
-            leavingStep.filePath,
-            this.currentStepIndex
+        } else if (leavingStep.action === 'createFolder') {
+          await this.deleteDirectoryIfEmpty(
+            this.storage.resolveFileUri(leavingStep.filePath),
+            config.resetUseTrash
           );
-          const leavingUri = this.storage.resolveFileUri(leavingStep.filePath);
+        } else if (leavingStep.action === 'closeTab') {
+          try {
+            await this.openAndFocusFile(this.storage.resolveFileUri(leavingStep.filePath), false, config);
+          } catch {
+            // Ignore if missing.
+          }
+        } else {
+          const reconstructed = reconstructWorkspaceAtStep(session, targetIndex);
+          const pathsToSync = new Set<string>();
+          if (leavingStep.filePath) {
+            pathsToSync.add(leavingStep.filePath);
+          }
+          if (leavingStep.oldFilePath) {
+            pathsToSync.add(leavingStep.oldFilePath);
+          }
 
-          if (leavingStep.action === 'createFile' && !prevState.exists) {
-            await this.closeFileTabsSilently(leavingUri);
-            await this.deleteFileIgnoreMissing(leavingUri);
-          } else if (prevState.exists) {
-            const editor = await this.openAndFocusFile(leavingUri, true);
-            await this.replaceEditorContentInstant(editor, prevState.content);
-            this.applyCursorAndScroll(editor, prevState.cursor, prevState.scrollLine);
+          for (const syncPath of pathsToSync) {
+            const uri = this.storage.resolveFileUri(syncPath);
+            const expected = reconstructed.files.get(syncPath);
+            if (!expected) {
+              await this.closeFileTabsSilently(uri);
+              await this.deleteFileIgnoreMissing(uri, config.resetUseTrash);
+            } else {
+              const editor = await this.openAndFocusFile(uri, true, config);
+              await this.replaceEditorContentInstant(editor, expected.content);
+              this.applyCursorAndScroll(editor, expected.cursor, expected.scrollLine);
+            }
           }
         }
 
-        // Focus the file belonging to the newly active step (or first initial file at -1).
         if (this.currentStepIndex >= 0) {
           const activeStep = session.steps[this.currentStepIndex];
-          if (
-            activeStep.action !== 'runCommand' &&
-            activeStep.filePath &&
-            activeStep.filePath !== leavingStep.filePath
-          ) {
-            const activeUri = this.storage.resolveFileUri(activeStep.filePath);
-            try {
-              const editor = await this.openAndFocusFile(activeUri, false);
-              this.applyCursorAndScroll(editor, activeStep.cursor, activeStep.scrollLine);
-            } catch {
-              // File might not exist if steps are out of order; skip focus switch.
-            }
+          if (activeStep.filePath !== leavingStep.filePath || activeStep.action === 'spotlight') {
+            await this.focusStepEditor(activeStep, config);
           }
         } else {
           const firstExisting = Object.entries(session.initialStates).find(
             ([, val]) => typeof val === 'string'
           );
           if (firstExisting) {
-            const firstUri = this.storage.resolveFileUri(firstExisting[0]);
             try {
-              await this.openAndFocusFile(firstUri, false);
+              await this.openAndFocusFile(this.storage.resolveFileUri(firstExisting[0]), false, config);
             } catch {
               // Ignore missing file.
             }
@@ -402,12 +632,17 @@ export class Player implements vscode.Disposable {
     this._onDidChangeState.fire();
 
     try {
-      // If we already finished playing once (or files aren't at initialStates),
-      // reset automatically so pressing Ctrl+Alt+P always replays cleanly from step 1.
+      const config = this.getLiveConfig();
       const atEnd = this.currentStepIndex + 1 >= session.steps.length;
-      if (atEnd || (this.currentStepIndex === -1 && (await this.needsResetToInitialStates(session)))) {
+      const resetCheck =
+        !atEnd && this.currentStepIndex === -1
+          ? await this.inspectResetState(session, config)
+          : { needed: atEnd };
+
+      if (resetCheck.needed) {
         await this.cancelActiveAnimation(false);
-        await this.resetWorkspaceToInitialStates(session);
+        await this.resetWorkspaceToInitialStates(session, resetCheck.plan);
+        this.chapterTracker.startTake();
         this._onDidChangeState.fire();
         await cancellableDelay(350, controller.signal);
       }
@@ -428,9 +663,8 @@ export class Player implements vscode.Disposable {
           break;
         }
 
-        const config = getStepCastConfig();
         if (!this.lastStepWasWhitespaceOnly) {
-          await cancellableDelay(config.autoPlayDelayMs, controller.signal);
+          await cancellableDelay(this.getLiveConfig().autoPlayDelayMs, controller.signal);
         }
       }
     } finally {
@@ -442,72 +676,234 @@ export class Player implements vscode.Disposable {
     }
   }
 
-  private async playCreateFileStep(step: StepCastStep, signal: AbortSignal): Promise<void> {
-    const config = getStepCastConfig();
-    const uri = this.storage.resolveFileUri(step.filePath);
-
-    await this.ensureParentDirectory(uri);
-    await vscode.workspace.fs.writeFile(uri, new Uint8Array());
-
-    this.fileHighlighter.highlightFile(uri, config.fileHighlightDurationMs);
+  private async revealHighlightAndHold(
+    uri: vscode.Uri,
+    kind: FileHighlightKind,
+    toastTitle: string,
+    config: StepCastConfig,
+    signal: AbortSignal,
+    holdMs = config.fileHighlightHoldMs
+  ): Promise<void> {
+    this.fileHighlighter.highlightFile(
+      uri,
+      config.fileHighlightDurationMs,
+      kind,
+      config.fileHighlightBadge
+    );
     try {
+      await vscode.commands.executeCommand('workbench.view.explorer');
       await vscode.commands.executeCommand('revealInExplorer', uri);
     } catch {
-      // revealInExplorer may be unavailable in workspaces without Explorer open.
+      // Explorer commands may be unavailable in headless or single-file windows.
     }
 
     if (config.showFileCreationToast) {
       void vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: `Creating file: ${step.filePath}`,
+          title: toastTitle,
           cancellable: false,
         },
-        () => cancellableDelay(1200)
+        () => cancellableDelay(Math.max(1100, holdMs))
       );
     }
 
-    // Brief pause so viewers register the new file highlighted in Explorer.
-    await cancellableDelay(600, signal);
+    if (holdMs > 0) {
+      await cancellableDelay(holdMs, signal);
+    }
+  }
+
+  private async focusStepEditor(step: StepCastStep, config: StepCastConfig): Promise<void> {
+    if (!step.filePath) {
+      return;
+    }
+    if (step.action === 'spotlight') {
+      try {
+        const editor = await this.openAndFocusFile(this.storage.resolveFileUri(step.filePath), false, config);
+        this.applySpotlightFocus(editor, step);
+      } catch {
+        // Skip if missing.
+      }
+      return;
+    }
+    if (step.action === 'edit' || step.action === 'createFile' || step.action === 'renameFile') {
+      try {
+        const editor = await this.openAndFocusFile(this.storage.resolveFileUri(step.filePath), false, config);
+        this.applyCursorAndScroll(editor, step.cursor, step.scrollLine);
+      } catch {
+        // Skip if missing.
+      }
+    }
+  }
+
+  private async playCreateFileStep(
+    session: StepCastSession,
+    stepIndex: number,
+    step: StepCastStep,
+    config: StepCastConfig,
+    signal: AbortSignal
+  ): Promise<void> {
+    const uri = this.storage.resolveFileUri(step.filePath);
+    await this.ensureParentDirectory(uri);
+    await vscode.workspace.fs.writeFile(uri, new Uint8Array());
+
+    await this.revealHighlightAndHold(
+      uri,
+      'create',
+      `Creating file: ${step.filePath}`,
+      config,
+      signal
+    );
 
     if (signal.aborted && !this.snapOnAbort) {
       return;
     }
 
-    const editor = await this.openAndFocusFile(uri, false);
+    if (!shouldOpenCreatedFile(session.steps, stepIndex, config.openCreatedFile)) {
+      return;
+    }
+
+    const editor = await this.openAndFocusFile(uri, false, config);
     this.focusDecorator.clearAll();
 
     if (step.content.length > 0) {
-      await this.applyContentToEditor(editor, step, signal);
+      await this.applyContentToEditor(editor, step, config, signal);
     } else {
       this.applyCursorAndScroll(editor, step.cursor, step.scrollLine);
     }
   }
 
-  private async playEditStep(step: StepCastStep, signal: AbortSignal): Promise<void> {
+  private async playCreateFolderStep(
+    step: StepCastStep,
+    config: StepCastConfig,
+    signal: AbortSignal
+  ): Promise<void> {
     const uri = this.storage.resolveFileUri(step.filePath);
-    const editor = await this.openAndFocusFile(uri, true);
-    this.focusDecorator.clearAll();
-    await this.applyContentToEditor(editor, step, signal);
+    await vscode.workspace.fs.createDirectory(uri);
+    await this.revealHighlightAndHold(
+      uri,
+      'create',
+      `Creating folder: ${step.filePath}`,
+      config,
+      signal
+    );
   }
 
-  private async playRunCommandStep(step: StepCastStep, signal: AbortSignal): Promise<void> {
+  private async playRenameFileStep(
+    step: StepCastStep,
+    config: StepCastConfig,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (!step.oldFilePath) {
+      return;
+    }
+    const oldUri = this.storage.resolveFileUri(step.oldFilePath);
+    const newUri = this.storage.resolveFileUri(step.filePath);
+
+    await this.closeFileTabsSilently(oldUri);
+    await this.ensureParentDirectory(newUri);
+
+    try {
+      await vscode.workspace.fs.rename(oldUri, newUri, { overwrite: true });
+    } catch {
+      await vscode.workspace.fs.writeFile(newUri, encoder.encode(step.content));
+    }
+
+    await this.revealHighlightAndHold(
+      newUri,
+      'rename',
+      `Renaming: ${step.oldFilePath} → ${step.filePath}`,
+      config,
+      signal
+    );
+
+    if (signal.aborted && !this.snapOnAbort) {
+      return;
+    }
+
+    const editor = await this.openAndFocusFile(newUri, false, config);
+    if (step.content.length > 0 && editor.document.getText() !== step.content) {
+      await this.replaceEditorContentInstant(editor, step.content);
+    }
+  }
+
+  private async playDeleteFileStep(
+    step: StepCastStep,
+    config: StepCastConfig,
+    signal: AbortSignal
+  ): Promise<void> {
+    const uri = this.storage.resolveFileUri(step.filePath);
+    await this.revealHighlightAndHold(
+      uri,
+      'delete',
+      `Deleting file: ${step.filePath}`,
+      config,
+      signal,
+      Math.min(900, config.fileHighlightHoldMs)
+    );
+
+    await this.closeFileTabsSilently(uri);
+    await this.deleteFileIgnoreMissing(uri, config.resetUseTrash);
+    this.fileHighlighter.clearUri(uri);
+  }
+
+  private async playSpotlightStep(step: StepCastStep, config: StepCastConfig): Promise<void> {
+    const editor = await this.openAndFocusFile(this.storage.resolveFileUri(step.filePath), false, config);
+    this.applySpotlightFocus(editor, step);
+  }
+
+  private applySpotlightFocus(editor: vscode.TextEditor, step: StepCastStep): void {
+    const maxLine = Math.max(0, editor.document.lineCount - 1);
+    const startLine = Math.min(Math.max(0, step.highlightRange?.startLine ?? step.cursor.line), maxLine);
+    const endLine = Math.min(Math.max(startLine, step.highlightRange?.endLine ?? startLine), maxLine);
+
+    const spotlightLines = new Set<number>();
+    for (let l = startLine; l <= endLine; l++) {
+      spotlightLines.add(l);
+    }
+
+    const range = new vscode.Range(
+      startLine,
+      0,
+      endLine,
+      editor.document.lineAt(endLine).text.length
+    );
+    editor.selection = new vscode.Selection(startLine, 0, startLine, 0);
+    editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+    this.focusDecorator.applyFocus(editor, spotlightLines, { autoClear: false, forceFocus: true });
+  }
+
+  private async playEditStep(
+    step: StepCastStep,
+    config: StepCastConfig,
+    signal: AbortSignal
+  ): Promise<void> {
+    const editor = await this.openAndFocusFile(this.storage.resolveFileUri(step.filePath), true, config);
+    this.focusDecorator.clearAll();
+    await this.applyContentToEditor(editor, step, config, signal);
+  }
+
+  private async playRunCommandStep(
+    step: StepCastStep,
+    config: StepCastConfig,
+    signal: AbortSignal
+  ): Promise<void> {
     const command = step.command?.trim();
     if (!command) {
       return;
     }
 
-    // Save dirty files first so compilers/runners execute the latest replayed code on disk.
     await vscode.workspace.saveAll(false);
     this.focusDecorator.clearAll();
 
-    const config = getStepCastConfig();
-    const cwd = this.storage.resolveDirectoryPath(step.cwd);
-
     await this.terminalPlayer.playCommand({
       command,
-      cwd,
+      cwd: this.storage.resolveDirectoryPath(step.cwd),
+      relativeCwd: step.cwd,
+      promptTemplate: config.terminalPromptTemplate,
+      clearBefore: step.clearBefore ?? config.clearTerminalBeforeCommand,
       typingSpeedMs: config.typingSpeedMs,
+      naturalTypingCadence: config.naturalTypingCadence,
       playbackMode: config.playbackMode,
       highlightCommand: config.highlightTerminalCommand,
       highlightPauseMs: config.commandHighlightPauseMs,
@@ -519,9 +915,9 @@ export class Player implements vscode.Disposable {
   private async applyContentToEditor(
     editor: vscode.TextEditor,
     step: StepCastStep,
+    config: StepCastConfig,
     signal: AbortSignal
   ): Promise<void> {
-    const config = getStepCastConfig();
     const targetContent = normalizeLineEndings(step.content, getDocumentEol(editor.document));
     const oldText = editor.document.getText();
     const changedLines = computeChangedLines(oldText, targetContent);
@@ -546,9 +942,6 @@ export class Player implements vscode.Disposable {
     }
 
     const plan = computeDiffPlan(oldText, targetContent);
-
-    // If a step only changes whitespace (e.g. auto-indent spaces on empty lines),
-    // apply it silently and immediately instead of animating invisible spaces/enters.
     if (isWhitespaceOnlyPlan(oldText, plan)) {
       this.lastStepWasWhitespaceOnly = true;
       await this.replaceEditorContentInstant(editor, targetContent);
@@ -556,122 +949,243 @@ export class Player implements vscode.Disposable {
       return;
     }
 
-    // 1. Apply all deletions in a single edit transaction (no undo spam).
-    if (plan.deletions.length > 0) {
-      const deleted = await editor.edit(
-        (editBuilder) => {
-          for (const del of plan.deletions) {
-            const startPos = editor.document.positionAt(del.start);
-            const endPos = editor.document.positionAt(del.end);
-            editBuilder.delete(new vscode.Range(startPos, endPos));
-          }
-        },
-        { undoStopBefore: false, undoStopAfter: false }
-      );
-
-      if (!deleted) {
-        await snapAndFinalize();
-        return;
-      }
-
-      const firstVisibleIns = plan.insertions.find((ins) => ins.text.trim().length > 0);
-      if (firstVisibleIns && !signal.aborted) {
-        const firstInsertLine = editor.document.positionAt(firstVisibleIns.offset).line;
-        this.focusDecorator.applyFocus(editor, new Set([firstInsertLine]), { autoClear: false });
-        await cancellableDelay(Math.min(config.typingSpeedMs * 3, 60), signal);
-      }
-    }
-
-    // 2. Type all insertions smoothly in ascending document order, spotlighting
-    // only the single line currently being typed.
-    const totalInsertChars = plan.insertions.reduce(
-      (sum, ins) => sum + ins.text.trim().length,
-      0
-    );
-    const burstSize = chooseBurstSize(totalInsertChars);
-    let insertedSoFar = 0;
-    let lastLiveLine = -1;
-    let lastLiveLineCount = -1;
-
-    const updateLiveTypingFocus = (line: number) => {
-      const currentLineCount = editor.document.lineCount;
-      if (line !== lastLiveLine || currentLineCount !== lastLiveLineCount) {
-        lastLiveLine = line;
-        lastLiveLineCount = currentLineCount;
-        this.focusDecorator.applyFocus(editor, new Set([line]), { autoClear: false });
-      }
-    };
-
-    outer: for (const ins of plan.insertions) {
-      if (signal.aborted) {
-        break;
-      }
-
-      const chunks = splitSmartTypingChunks(ins.text, burstSize);
-      let liveOffset = ins.offset + insertedSoFar;
-
-      if (ins.text.trim().length > 0) {
-        const startPos = editor.document.positionAt(liveOffset);
-        editor.revealRange(
-          new vscode.Range(startPos, startPos),
-          vscode.TextEditorRevealType.InCenterIfOutsideViewport
-        );
-      }
-
-      for (const chunk of chunks) {
-        if (signal.aborted) {
-          break outer;
-        }
-
-        const insertPos = editor.document.positionAt(liveOffset);
-        const ok = await editor.edit(
+    await this.studioMode.runWithTypingCleanliness(async () => {
+      if (plan.deletions.length > 0) {
+        const deleted = await editor.edit(
           (editBuilder) => {
-            editBuilder.insert(insertPos, chunk.text);
+            for (const del of plan.deletions) {
+              editBuilder.delete(
+                new vscode.Range(
+                  editor.document.positionAt(del.start),
+                  editor.document.positionAt(del.end)
+                )
+              );
+            }
           },
           { undoStopBefore: false, undoStopAfter: false }
         );
 
-        if (!ok) {
+        if (!deleted) {
           await snapAndFinalize();
           return;
         }
 
-        liveOffset += chunk.text.length;
-        insertedSoFar += chunk.text.length;
+        const firstVisibleIns = plan.insertions.find((ins) => ins.text.trim().length > 0);
+        if (firstVisibleIns && !signal.aborted) {
+          const firstInsertLine = editor.document.positionAt(firstVisibleIns.offset).line;
+          this.focusDecorator.applyFocus(editor, new Set([firstInsertLine]), { autoClear: false });
+          await cancellableDelay(Math.min(config.typingSpeedMs * 3, 60), signal);
+        }
+      }
 
-        if (chunk.instant) {
-          continue;
+      const totalInsertChars = plan.insertions.reduce(
+        (sum, ins) => sum + ins.text.trim().length,
+        0
+      );
+      const burstSize = chooseBurstSize(totalInsertChars);
+      const writtenLines = new Set<number>();
+      let insertedSoFar = 0;
+      let lastLiveLine = -1;
+      let lastLiveLineCount = -1;
+      let lastRenderedWrittenSize = 0;
+      let hasTypedVisibleText = false;
+      let pausedForNextLine = false;
+      let lastTypedLine = -1;
+      let cachedLineIndex = -1;
+      let cachedLineText = '';
+
+      const waitBetweenLines = async (): Promise<boolean> => {
+        const liveCfg = this.getLiveConfig();
+        const lineWaitMs = computeLineDelayMs(
+          liveCfg.lineDelayMs,
+          liveCfg.typingSpeedMs,
+          liveCfg.naturalTypingCadence
+        );
+        await cancellableDelay(lineWaitMs, signal);
+        pausedForNextLine = true;
+        return signal.aborted;
+      };
+
+      outer: for (const ins of plan.insertions) {
+        if (signal.aborted) {
+          break;
         }
 
-        const caretPos = editor.document.positionAt(liveOffset);
-        editor.selection = new vscode.Selection(caretPos, caretPos);
-        updateLiveTypingFocus(caretPos.line);
-        editor.revealRange(
-          new vscode.Range(caretPos, caretPos),
-          vscode.TextEditorRevealType.InCenterIfOutsideViewport
-        );
+        const chunks = splitSmartTypingChunks(ins.text, burstSize);
+        let liveOffset = ins.offset + insertedSoFar;
 
-        await cancellableDelay(config.typingSpeedMs, signal);
+        if (ins.text.trim().length > 0) {
+          const startPos = editor.document.positionAt(liveOffset);
+          if (hasTypedVisibleText && !pausedForNextLine && startPos.line !== lastTypedLine) {
+            if (await waitBetweenLines()) {
+              break outer;
+            }
+          }
+          editor.revealRange(
+            new vscode.Range(startPos, startPos),
+            vscode.TextEditorRevealType.InCenterIfOutsideViewport
+          );
+        }
+
+        for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+          const chunk = chunks[chunkIndex];
+          if (signal.aborted) {
+            break outer;
+          }
+
+          const isLastChunk = chunkIndex === chunks.length - 1;
+          const startsWithNewline = chunk.text.startsWith('\n') || chunk.text.startsWith('\r');
+
+          // Pause between two lines before starting the next line (skip trailing EOF newlines).
+          if (
+            startsWithNewline &&
+            hasTypedVisibleText &&
+            !pausedForNextLine &&
+            (!chunk.instant || !isLastChunk)
+          ) {
+            if (await waitBetweenLines()) {
+              break outer;
+            }
+          }
+
+          const insertPos = editor.document.positionAt(liveOffset);
+          const ok = await editor.edit(
+            (editBuilder) => {
+              editBuilder.insert(insertPos, chunk.text);
+            },
+            { undoStopBefore: false, undoStopAfter: false }
+          );
+
+          if (!ok) {
+            await snapAndFinalize();
+            return;
+          }
+
+          liveOffset += chunk.text.length;
+          insertedSoFar += chunk.text.length;
+
+          const caretPos = editor.document.positionAt(liveOffset);
+          recordTypedChunkLines(
+            writtenLines,
+            insertPos.line,
+            insertPos.character,
+            caretPos.line,
+            chunk,
+            isLastChunk
+          );
+
+          if (chunk.instant) {
+            continue;
+          }
+
+          editor.selection = new vscode.Selection(caretPos, caretPos);
+
+          const currentLineCount = editor.document.lineCount;
+          if (
+            writtenLines.size !== lastRenderedWrittenSize ||
+            caretPos.line !== lastLiveLine ||
+            currentLineCount !== lastLiveLineCount
+          ) {
+            lastRenderedWrittenSize = writtenLines.size;
+            lastLiveLine = caretPos.line;
+            lastLiveLineCount = currentLineCount;
+            this.focusDecorator.applyFocus(editor, writtenLines, { autoClear: false });
+          }
+
+          editor.revealRange(
+            new vscode.Range(caretPos, caretPos),
+            vscode.TextEditorRevealType.InCenterIfOutsideViewport
+          );
+
+          if (caretPos.line !== cachedLineIndex || caretPos.character <= 24) {
+            cachedLineIndex = caretPos.line;
+            cachedLineText = editor.document.lineAt(caretPos.line).text;
+          }
+
+          if (!startsWithNewline) {
+            hasTypedVisibleText = true;
+            pausedForNextLine = false;
+            lastTypedLine = caretPos.line;
+
+            const liveCfg = this.getLiveConfig();
+            const delayMs = computeChunkDelayMs(
+              chunk.text,
+              liveCfg.typingSpeedMs,
+              liveCfg.naturalTypingCadence,
+              cachedLineText
+            );
+            await cancellableDelay(delayMs, signal);
+          }
+        }
       }
+
+      if (signal.aborted) {
+        if (this.snapOnAbort) {
+          await snapAndFinalize();
+        }
+        return;
+      }
+
+      await snapAndFinalize();
+    });
+  }
+
+  private recordTabAccess(uri: vscode.Uri): void {
+    const key = uri.toString();
+    const existingIdx = this.tabAccessOrder.indexOf(key);
+    if (existingIdx !== -1) {
+      this.tabAccessOrder.splice(existingIdx, 1);
     }
+    this.tabAccessOrder.push(key);
+  }
 
-    if (signal.aborted) {
-      if (this.snapOnAbort) {
-        await snapAndFinalize();
-      }
+  private async enforceMaxOpenTabs(activeUri: vscode.Uri, maxTabs: number): Promise<void> {
+    if (maxTabs <= 0) {
       return;
     }
 
-    // Guarantee exact final state in case of external edits during typing.
-    await snapAndFinalize();
+    const activeKey = activeUri.toString();
+    const allTextTabs: Array<{ tab: vscode.Tab; uri: vscode.Uri }> = [];
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        if (tab.input instanceof vscode.TabInputText) {
+          allTextTabs.push({ tab, uri: tab.input.uri });
+        }
+      }
+    }
+
+    if (allTextTabs.length <= maxTabs) {
+      return;
+    }
+
+    const toClose = allTextTabs
+      .filter((entry) => entry.uri.toString() !== activeKey && !entry.tab.isDirty)
+      .sort(
+        (a, b) =>
+          this.tabAccessOrder.indexOf(a.uri.toString()) -
+          this.tabAccessOrder.indexOf(b.uri.toString())
+      )
+      .slice(0, allTextTabs.length - maxTabs)
+      .map((c) => c.tab);
+
+    if (toClose.length > 0) {
+      try {
+        await vscode.window.tabGroups.close(toClose, true);
+      } catch {
+        // Ignore tab close failures.
+      }
+    }
   }
 
   private async openAndFocusFile(
     uri: vscode.Uri,
-    createIfMissing: boolean
+    createIfMissing: boolean,
+    config: StepCastConfig
   ): Promise<vscode.TextEditor> {
     const active = vscode.window.activeTextEditor;
     if (active && active.document.uri.toString() === uri.toString()) {
+      this.recordTabAccess(uri);
+      await this.enforceMaxOpenTabs(uri, config.maxOpenTabs);
       return active;
     }
 
@@ -685,7 +1199,10 @@ export class Player implements vscode.Disposable {
     }
 
     const doc = await vscode.workspace.openTextDocument(uri);
-    return vscode.window.showTextDocument(doc, { preview: false });
+    const editor = await vscode.window.showTextDocument(doc, { preview: false });
+    this.recordTabAccess(uri);
+    await this.enforceMaxOpenTabs(uri, config.maxOpenTabs);
+    return editor;
   }
 
   private async replaceEditorContentInstant(
@@ -694,7 +1211,6 @@ export class Player implements vscode.Disposable {
   ): Promise<void> {
     const doc = editor.document;
     const normalized = normalizeLineEndings(content, getDocumentEol(doc));
-
     if (doc.getText() === normalized) {
       return;
     }
@@ -719,14 +1235,11 @@ export class Player implements vscode.Disposable {
     const doc = editor.document;
     const maxLine = Math.max(0, doc.lineCount - 1);
     const safeLine = Math.min(Math.max(0, cursor.line), maxLine);
-    const lineLen = doc.lineAt(safeLine).text.length;
-    const safeChar = Math.min(Math.max(0, cursor.character), lineLen);
+    const safeChar = Math.min(Math.max(0, cursor.character), doc.lineAt(safeLine).text.length);
     const pos = new vscode.Position(safeLine, safeChar);
 
     editor.selection = new vscode.Selection(pos, pos);
-
-    const safeScroll = Math.min(Math.max(0, scrollLine), maxLine);
-    const scrollPos = new vscode.Position(safeScroll, 0);
+    const scrollPos = new vscode.Position(Math.min(Math.max(0, scrollLine), maxLine), 0);
     editor.revealRange(new vscode.Range(scrollPos, scrollPos), vscode.TextEditorRevealType.AtTop);
     editor.revealRange(
       new vscode.Range(pos, pos),
@@ -744,7 +1257,6 @@ export class Player implements vscode.Disposable {
     }
 
     if (openDoc.isDirty) {
-      // Revert reloads the exact bytes from disk, clears dirty state, and avoids formatOnSave.
       await vscode.window.showTextDocument(openDoc, { preview: false });
       try {
         await vscode.commands.executeCommand('workbench.action.files.revert');
@@ -766,8 +1278,29 @@ export class Player implements vscode.Disposable {
     }
   }
 
+  private async closeStrayTabs(allowedUris: ReadonlySet<string>): Promise<void> {
+    const strayTabs: vscode.Tab[] = [];
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        if (
+          tab.input instanceof vscode.TabInputText &&
+          !tab.isDirty &&
+          !allowedUris.has(tab.input.uri.toString())
+        ) {
+          strayTabs.push(tab);
+        }
+      }
+    }
+    if (strayTabs.length > 0) {
+      try {
+        await vscode.window.tabGroups.close(strayTabs, true);
+      } catch {
+        // Ignore tab close failures.
+      }
+    }
+  }
+
   private async closeFileTabsSilently(uri: vscode.Uri): Promise<void> {
-    // If the document is dirty, revert and close without triggering a save prompt.
     const openDoc = findOpenDocument(uri);
     if (openDoc?.isDirty) {
       try {
@@ -788,11 +1321,25 @@ export class Player implements vscode.Disposable {
     }
   }
 
-  private async deleteFileIgnoreMissing(uri: vscode.Uri): Promise<void> {
+  private async deleteFileIgnoreMissing(uri: vscode.Uri, useTrash: boolean): Promise<boolean> {
     try {
-      await vscode.workspace.fs.delete(uri, { useTrash: false });
+      await vscode.workspace.fs.delete(uri, { useTrash });
+      return true;
     } catch {
-      // Ignore FileNotFound or already-deleted files.
+      return false;
+    }
+  }
+
+  private async deleteDirectoryIfEmpty(uri: vscode.Uri, useTrash: boolean): Promise<boolean> {
+    try {
+      const entries = await vscode.workspace.fs.readDirectory(uri);
+      if (entries.length > 0) {
+        return false;
+      }
+      await vscode.workspace.fs.delete(uri, { recursive: true, useTrash });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -803,44 +1350,8 @@ export class Player implements vscode.Disposable {
     }
   }
 
-  private reconstructFileStateAt(
-    session: StepCastSession,
-    filePath: string,
-    upToStepIndex: number
-  ): ReconstructedFileState {
-    for (let i = upToStepIndex; i >= 0; i--) {
-      const step = session.steps[i];
-      if (step.filePath === filePath) {
-        return {
-          exists: true,
-          content: step.content,
-          cursor: step.cursor,
-          scrollLine: step.scrollLine,
-        };
-      }
-    }
-
-    const initial = session.initialStates[filePath];
-    if (initial === null || initial === undefined) {
-      return {
-        exists: false,
-        content: '',
-        cursor: { line: 0, character: 0 },
-        scrollLine: 0,
-      };
-    }
-
-    return {
-      exists: true,
-      content: initial,
-      cursor: { line: 0, character: 0 },
-      scrollLine: 0,
-    };
-  }
-
   private notifyNonSilent(message: string, kind: 'info' | 'warning'): void {
-    const config = getStepCastConfig();
-    if (config.silentPlayback) {
+    if (this.getLiveConfig().silentPlayback) {
       this.statusBar.showTransient(message, kind, 2200);
       return;
     }
@@ -857,6 +1368,7 @@ export class Player implements vscode.Disposable {
       this.snapOnAbort = false;
       this.activeAbortController.abort();
     }
+    this.configListener.dispose();
     this._onDidChangeState.dispose();
   }
 }
